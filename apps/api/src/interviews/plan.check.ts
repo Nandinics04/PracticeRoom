@@ -51,15 +51,17 @@ assert.deepEqual(jobPlan.sections[0].questions[0].sourceUrls,[
 const skill = toInterviewConfiguration({
     mode: "skill",
     skills: ["JavaScript", "React", "Node.js"],
-    interviewType: "coding",
     experienceLevel: "entry",
     difficulty: "medium",
     durationMinutes: 40,
 });
 
 const skillPlan=buildInterviewPlan(skill, []);
+assert.equal(skill.interviewType, "skill");
 assert.equal(skillPlan.title, "JavaScript, React, Node.js");
 assert.equal(skillPlan.totalMinutes, 40);
 assert.deepEqual(skillPlan.sourceUrls, []);
-assert.deepEqual(skillPlan.sections.map((section)=> section.minutes), [13,13,14]);
+assert.deepEqual(skillPlan.sections.map((section) => section.name), ["Skill concepts"]);
+assert.equal((skillPlan.introMinutes ?? 0) + skillPlan.sections.reduce((sum, section) => sum + section.minutes, 0), 40);
+assert.deepEqual(displaySections(skillPlan).map((section) => section.name), ["Introduction", "Skill concepts"]);
 console.log("interiew plan ok");

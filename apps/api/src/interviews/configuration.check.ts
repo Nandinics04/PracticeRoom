@@ -30,6 +30,7 @@ const skill = toInterviewConfiguration({
   });
 
   assert.deepEqual(skill.skills, ["React", "SQL"]);
+  assert.equal(skill.interviewType, "skill");
   assert.equal(skill.job, undefined);
   assert.throws(() =>
     toInterviewConfiguration({

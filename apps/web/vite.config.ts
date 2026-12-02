@@ -13,5 +13,8 @@ export default defineConfig({
   },
   worker: { format: "es" },
   build: { target: "esnext" },
-  optimizeDeps: { exclude: ["kokoro-js"] },
+  optimizeDeps: {
+    exclude: ["kokoro-js"],
+    include: ["pdfjs-dist"],
+  },
 })

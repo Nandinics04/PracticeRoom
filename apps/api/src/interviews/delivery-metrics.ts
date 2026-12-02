@@ -1,4 +1,5 @@
 import type { InterviewFeedback, QuestionScore, ScoreFigure, TurnMeasure } from "@practice-room/shared-types";
+import { brushTopicLabel } from "./brush-topic";
 import type { TranscriptEntry } from "./interview-session";
 
 function clamp(score: number) {
@@ -86,15 +87,17 @@ export function applyMeasuredReport(report: InterviewFeedback, transcript: Trans
         content.push(ownership);
     }
     const brushUp = answered
-        .filter((entry) => entry.outcome === "polite_opt_out")
-        .map((entry) => entry.prompt.replace(/\s+/g, " ").trim())
+        .filter((entry) => entry.outcome === "polite_opt_out" || entry.outcome === "conceptual_pass")
+        .map((entry) => brushTopicLabel(entry.prompt, entry.sectionName))
         .filter((prompt, index, all) => prompt && all.indexOf(prompt) === index)
         .slice(0, 6);
-    const questions: QuestionScore[] = (report.questions ?? []).map((question, index) => {
-        const passed = answered[index]?.outcome === "polite_opt_out";
+    const questions: QuestionScore[] = (report.questions ?? []).map((question) => {
+        const matched = answered.find((entry) => entry.prompt.replace(/\s+/g, " ").trim() === question.prompt.replace(/\s+/g, " ").trim())
+            ?? answered.find((entry) => question.prompt && entry.prompt.includes(question.prompt.slice(0, 40)));
+        const passed = matched?.outcome === "polite_opt_out" || matched?.outcome === "conceptual_pass";
         return {
             ...question,
-            action: answered[index]?.action ?? question.action ?? "",
+            action: matched?.action ?? question.action ?? "",
             honestPass: passed || undefined,
             worked: passed ? "You said this was unfamiliar instead of guessing." : question.worked,
             missing: passed ? "" : question.missing,

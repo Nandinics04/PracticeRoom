@@ -27,6 +27,7 @@ export type SessionRecord = {
     feedback: InterviewFeedback | null;
     cursor: InterviewCursor;
     config: InterviewConfiguration;
+    createdAt?: string | null;
     startedAt?: string | null;
     wrapUpUntil?: string | null;
     startsAt?: string | null;
@@ -39,6 +40,7 @@ export class InterviewSession{
     transcript: TranscriptEntry[]=[];
     feedback: InterviewFeedback | null = null;
     cursor: InterviewCursor={sectionIndex: 0, followUpUsed: false, introduced: false, replies: 0};
+    createdAt: string | null=null;
     startedAt: string | null=null;
     wrapUpUntil: string | null=null;
     startsAt: string | null=null;
@@ -49,7 +51,9 @@ export class InterviewSession{
         this.config=config;
     }
     static create(config: InterviewConfiguration){
-        return new InterviewSession(config);
+        const session = new InterviewSession(config);
+        session.createdAt = new Date().toISOString();
+        return session;
     }
     assignOwner(ownerId: string){
         this.ownerId=ownerId;
@@ -144,6 +148,7 @@ export class InterviewSession{
           feedback: this.feedback,
           cursor: this.cursor,
           config: this.config,
+          createdAt: this.createdAt,
           startedAt: this.startedAt,
           wrapUpUntil: this.wrapUpUntil,
           startsAt: this.startsAt,
@@ -158,6 +163,7 @@ export class InterviewSession{
         session.transcript = record.transcript.map((entry) => ({ ...entry }));
         session.feedback = record.feedback;
         session.cursor = { ...record.cursor };
+        session.createdAt = record.createdAt ?? record.startedAt ?? null;
         session.startedAt = record.startedAt ?? null;
         session.wrapUpUntil = record.wrapUpUntil ?? null;
         session.startsAt = record.startsAt ?? null;

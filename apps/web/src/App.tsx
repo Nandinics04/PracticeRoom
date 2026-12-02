@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { BrandMark } from "./BrandMark";
 import { cancelInterviewer, prepareInterviewerVoice, speakAsInterviewer, unlockInterviewerVoice } from "./interviewer-voice";
 import { apiUrl } from "./apiBase";
 
@@ -7,6 +8,12 @@ prepareInterviewerVoice("That makes sense.");
 import { openTurnEar, wavFromSpeech, type TurnEar } from "./turn-vad";
 import "./App.css";
 import { Dashboard } from "./dashboard/Dashboard";
+import {
+    appendBankQuestionToDescription,
+    clearBankQuestionsFromDescription,
+    mapBankRoundToInterviewType,
+    removeBankQuestionFromDescription,
+} from "./dashboard/QuestionBanksPanel";
 import { ReadyRoom } from "./dashboard/ReadyRoom";
 import { LiveStage } from "./room/LiveStage";
 import { canRun, editorLanguage, starterFor } from "./room/coding-problem";
@@ -133,7 +140,8 @@ type InterviewSummary={
 
 function openingLine(topic: string) {
     const role = topic.trim() || "this role";
-    return `Hi, thanks for joining. I'll let you start us off for ${role}. Say hello, tell me your name, and a little about yourself.`;
+    // Keep in sync with apps/api/src/interviews/interviewer.ts firstQuestion().
+    return `Hi — thanks for joining today for ${role}. I'm your interviewer. To start, could you introduce yourself briefly?`;
 }
 
 function spokenLine(prompt: string){
@@ -160,51 +168,70 @@ function spokenLine(prompt: string){
 
 function readableResume(text: string) {
     const joined = text
-        .replace(/[^\x09\x0A\x0D\x20-\x7E]/g, " ")
+        .replace(/\u0000/g, " ")
+        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F]/g, " ")
         .split(/\n+/)
         .map((line) => line.replace(/\s+/g, " ").trim())
-        .filter((line) => (line.match(/[A-Za-z]/g) ?? []).length >= 3)
+        .filter((line) => (line.match(/\p{L}/gu) ?? []).length >= 3)
         .join("\n")
         .trim();
-    const letters = (joined.match(/[A-Za-z]/g) ?? []).length;
+    const letters = (joined.match(/\p{L}/gu) ?? []).length;
     return letters >= 40 ? joined.slice(0, 4000) : "";
 }
 
-async function readPdfResume(file: File){
+async function readPdfResume(file: File) {
     const pdfjs = await import("pdfjs-dist");
-    const worker = await import("../node_modules/pdfjs-dist/build/pdf.worker.min.mjs?url");
+    // Vite resolves this into a bundled asset URL (works in dev + production builds).
+    const worker = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
     pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
     const data = new Uint8Array(await file.arrayBuffer());
-    const document = await pdfjs.getDocument({ data }).promise;
+    const document = await pdfjs.getDocument({ data, useSystemFonts: true }).promise;
     const pages: string[] = [];
-    for (let number = 1; number <= Math.min(document.numPages, 4); number += 1) {
+    for (let number = 1; number <= Math.min(document.numPages, 6); number += 1) {
         const page = await document.getPage(number);
         const content = await page.getTextContent();
-        pages.push(content.items.map((item) => ("str" in item ? item.str : "")).join(" "));
+        const line = content.items
+            .map((item) => ("str" in item ? String(item.str) : ""))
+            .filter(Boolean)
+            .join(" ");
+        if (line.trim()) {
+            pages.push(line);
+        }
     }
     return readableResume(pages.join("\n"));
 }
 
-async function readResumeFile(file: File){
+async function readResumeFile(file: File): Promise<{ text: string; reason?: string }> {
     const name = file.name.toLowerCase();
     if (name.endsWith(".txt") || name.endsWith(".md") || file.type.startsWith("text/")) {
-        return readableResume(await file.text());
+        const text = readableResume(await file.text());
+        return text ? { text } : { text: "", reason: "That text file did not contain enough readable resume content." };
     }
     if (name.endsWith(".pdf") || file.type === "application/pdf") {
         try {
             const text = await readPdfResume(file);
             if (text) {
-                return text;
+                return { text };
             }
+            return {
+                text: "",
+                reason: "That PDF looks image-based or scanned. Use a text-based PDF, or paste the resume into Notes.",
+            };
         } catch {
-            return "";
+            return {
+                text: "",
+                reason: "Could not open that PDF in the browser. Try another PDF export, or paste the resume into Notes.",
+            };
         }
     }
     const raw = new TextDecoder("latin1").decode(await file.arrayBuffer());
     const extracted = [...raw.matchAll(/\((?:\\\)|[^)\\]){12,}\)/g)]
         .map((match) => match[0].slice(1, -1).replace(/\\n/g, "\n").replace(/\\(.)/g, "$1"))
         .join("\n");
-    return readableResume(extracted);
+    const text = readableResume(extracted);
+    return text
+        ? { text }
+        : { text: "", reason: "Could not read that resume. Use a .txt, .md, or text-based PDF." };
 }
 
 function askFullscreen() {
@@ -986,7 +1013,7 @@ export default function App(){
           setPlace("briefing");
           if (saved.status === "ready") {
             unlockInterviewerVoice();
-            const opening = spokenLine(saved.interviewType === "behavioral" && saved.prompt ? saved.prompt : openingLine(saved.title || ""));
+            const opening = spokenLine((saved.prompt || "").trim() || openingLine(saved.title || ""));
             prepareInterviewerVoice(opening);
             if (saved.preload) {
               prepareInterviewerVoice(spokenLine(saved.preload));
@@ -1049,7 +1076,12 @@ export default function App(){
             setPending("");
             return;
         }
-      if(interviewType === "technical" && !resume.trim()){
+      if(mode === "skill" && !skills.split(",").map((skill) => skill.trim()).filter(Boolean).length){
+            setError("Add at least one skill to practice.");
+            setPending("");
+            return;
+        }
+      if(mode === "job" && interviewType === "technical" && !resume.trim()){
             setError("Add a resume for a technical round. The questions come from it, plus a puzzle and the job requirements.");
             setPending("");
             return;
@@ -1073,8 +1105,6 @@ export default function App(){
         : {
             mode,
             skills: skills.split(",").map((skill) => skill.trim()).filter(Boolean),
-            interviewType,
-            ...(interviewType === "coding" ? { codingLanguage } : {}),
             experienceLevel,
             difficulty,
             durationMinutes: Number(durationMinutes),
@@ -1111,9 +1141,11 @@ export default function App(){
         }
         const codingRoom = result.interviewType === "coding";
         const behavioralRoom = result.interviewType === "behavioral";
-        const greeting = behavioralRoom
-            ? (result.prompt ? spokenLine(result.prompt) : "")
-            : spokenLine(openingLine(result.title || ""));
+        // Prefer the prepared server prompt so voice and on-screen text stay identical.
+        const greeting = spokenLine(
+            (result.prompt || "").trim()
+            || (behavioralRoom ? "" : openingLine(result.title || "")),
+        );
         if (codingRoom && !code.trim()) {
             setCode(starterFor(editorLanguage(result.title || "", result.codingLanguage)));
         }
@@ -1139,18 +1171,23 @@ export default function App(){
             return;
         }
         const next=await response.json();
-        const shown = (next.sectionName === "Introduction" || result.interviewType === "behavioral") && typeof next.prompt === "string" && next.prompt.trim() ? spokenLine(next.prompt) : greeting;
+        const shown = typeof next.prompt === "string" && next.prompt.trim()
+            ? spokenLine(next.prompt)
+            : greeting;
         if (typeof next.problem === "string" && next.problem.trim()) {
             setProblemText(next.problem);
         }
         setTurn({ ...next, prompt: shown, sectionName: next.sectionName || (result.interviewType === "behavioral" ? (result.sections[0]?.name || "Warm-up & Pitch") : "Introduction") });
-        if (result.interviewType === "behavioral" && shown && shown !== greeting) {
+        if (shown && shown !== greeting) {
+            cancelInterviewer();
+            beginSpeech(shown);
+        } else if (!greeting && shown) {
             beginSpeech(shown);
         }
         if (typeof next.preload === "string" && next.preload.trim()) {
             prepareInterviewerVoice(spokenLine(next.preload));
         }
-        setLines([{role: "interviewer", text: spokenLine(shown)}]);
+        setLines(shown ? [{role: "interviewer", text: shown}] : []);
         setResult({...result, status: next.status, durationMinutes: next.durationMinutes ?? result.durationMinutes, startedAt: next.startedAt ?? result.startedAt, wrapUpUntil: next.wrapUpUntil ?? result.wrapUpUntil});
         if(next.status === "live"){
             void startCamera();
@@ -1422,12 +1459,13 @@ export default function App(){
             <div className="gate">
                 {!authReady ? (
                     <section className="gate-card">
-                        <p className="mark">PracticeRoom</p>
+                        <BrandMark className="gate-logo" wordmark="PracticeRoom" />
                         <h1>PracticeRoom</h1>
                         <p className="lede">Checking your account.</p>
                     </section>
                 ) : !account ? (
                     <form className="gate-card" onSubmit={submitAuth}>
+                        <BrandMark className="gate-logo" wordmark="PracticeRoom" />
                         <h1>PracticeRoom</h1>
                         <p className="lede">{authMode === "signup" ? "A practice interview starts here." : "Welcome back."}</p>
                         {error ? <p className="error">{error}</p> : null}
@@ -1458,6 +1496,7 @@ export default function App(){
                     </form>
                 ) : (
                     <form className="gate-card" onSubmit={submitProfile}>
+                        <BrandMark className="gate-logo" wordmark="PracticeRoom" />
                         <h1>PracticeRoom</h1>
                         <p className="lede">Three questions, then your first interview.</p>
                         {error ? <p className="error">{error}</p> : null}
@@ -1486,7 +1525,7 @@ export default function App(){
                     </form>
                 )}
                 <aside className="gate-panel" aria-hidden="true">
-                    <p className="gate-brand">PracticeRoom</p>
+                    <BrandMark className="gate-brand" wordmark="PracticeRoom" />
                     <div className="gate-metrics">
                         <p><span>Question</span>Tell me about a project you owned.</p>
                         <p><span>Your turn</span>Speak the answer. A pause sends it.</p>
@@ -1598,7 +1637,26 @@ export default function App(){
                     setMode("skill");
                     setSkills(topic.slice(0, 80));
                     setMaterials(topic);
-                    setInterviewType("technical");
+                    setInterviewType("skill");
+                }}
+                onAddBankQuestion={(item) => {
+                    setMode("job");
+                    setCompany((current) => current.trim() || item.company);
+                    setRole((current) => current.trim() || "Software Engineer");
+                    setDescription((current) => appendBankQuestionToDescription(current, item));
+                    setInterviewType((current) => {
+                        if (current && current !== "skill") {
+                            return current;
+                        }
+                        return mapBankRoundToInterviewType(item.round);
+                    });
+                    setError("");
+                }}
+                onRemoveBankQuestion={(item) => {
+                    setDescription((current) => removeBankQuestionFromDescription(current, item));
+                }}
+                onClearBankQuestions={() => {
+                    setDescription((current) => clearBankQuestionsFromDescription(current));
                 }}
                 launcher={{
                     interviewType,
@@ -1610,7 +1668,14 @@ export default function App(){
                     role,
                     onRole: setRole,
                     mode,
-                    onMode: setMode,
+                    onMode: (next) => {
+                        setMode(next);
+                        if (next === "skill") {
+                            setInterviewType("skill");
+                        } else if (interviewType === "skill") {
+                            setInterviewType("technical");
+                        }
+                    },
                     skills,
                     onSkills: setSkills,
                     description,
@@ -1624,11 +1689,11 @@ export default function App(){
                             setResumeName("");
                             return;
                         }
-                        void readResumeFile(file).then((text) => {
+                        void readResumeFile(file).then(({ text, reason }) => {
                             if (!text) {
                                 setResume("");
                                 setResumeName("");
-                                setError("Could not read that resume. Use a text file or a text-based PDF.");
+                                setError(reason || "Could not read that resume. Use a text file or a text-based PDF.");
                                 return;
                             }
                             setError("");

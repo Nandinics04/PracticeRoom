@@ -10,6 +10,7 @@ from technical_graph import (
     _detect_opt_out,
     _short_spoken,
     load_local_env,
+    resolve_chat_models,
 )
 
 BEHAVIORAL_SECTIONS = [
@@ -232,73 +233,69 @@ def plan_behavioral_interview(payload: dict[str, Any]) -> dict[str, Any] | None:
     load_local_env()
     base = os.environ.get("PRACTICE_ROOM_LLM_BASE", "https://api.openai.com/v1").rstrip("/")
     configured = os.environ.get("PRACTICE_ROOM_LLM_MODEL", "gpt-4o-mini")
-    model = "llama-3.3-70b-versatile" if "groq.com" in base else configured
+    strong, fast = resolve_chat_models(base, configured)
+    plan_models = [fast] if fast == strong else [fast, strong]
 
     level = str(payload.get("experienceLevel") or "mid").lower()
     calibration = LEVEL_CALIBRATION.get(level, LEVEL_CALIBRATION["mid"])
     sections = [str(s) for s in (payload.get("sections") or BEHAVIORAL_SECTIONS)]
+    # Shorter theme cues keep prepare faster without losing structure.
+    compact_banks = "\n".join(
+        f"{section}: " + "; ".join(themes[:4])
+        for section, themes in SECTION_BANKS.items()
+    )
 
     system_prompt = f"""You are a Hiring Manager designing a behavioral interview.
-Use Chain-of-Thought in the "reasoning" field FIRST (private; never spoken). Then write questions.
-Return JSON only with keys: reasoning, competencies, resume_anchors, questions.
+Return JSON only: reasoning, competencies, resume_anchors, questions. Be concise.
 
 Calibration:
 {calibration}
 
-Fixed section arc (minutes are enforced by the backend — you only author the opening seed per section):
-1) Warm-up & Pitch (~3m)
-2) Resume Deep-Dive (~8m)
-3) Core Competency Scenarios (~14m) — deepest slot
-4) Culture Fit & Reverse Q&A (~5m)
-Optional wrap-up is handled separately after these sections.
+Sections in order {sections}:
+Warm-up & Pitch → Resume Deep-Dive → Core Competency Scenarios → Culture Fit & Reverse Q&A.
 
-Theme banks (inspiration only — NEVER copy these phrases as a fixed script; author a fresh question grounded in THIS candidate's resume/JD):
-{_section_bank_lines()}
-
-Competency arc reference:
-{chr(10).join('- ' + t for t in BEHAVIORAL_THEMES)}
-
-Chain-of-Thought steps inside "reasoning":
-1. Scan resume + JD: name 1-2 concrete anchors (employer, project, stack, or responsibility).
-2. Choose top 3 soft-skill competencies for this level and company.
-3. For each of these exact sectionNames in order {sections}, pick ONE theme from that section's bank and rewrite it into a natural spoken question that names a resume/JD detail when possible.
-4. Prefer Core Competency Scenarios themes that match the JD (e.g. ownership, teamwork, problem-solving) — not a random textbook list.
-5. Culture Fit must invite reverse Q&A at the end of that seed or in followUpPrompt.
+Theme cues (inspire only; rewrite for THIS resume/JD; never paste):
+{compact_banks}
 
 Rules:
-- Exactly one question object per sectionName (4 total). Copy sectionName exactly.
-- Each prompt: 1-2 short spoken sentences, under 35 words, AT MOST ONE question (no multi-part).
-- followUpPrompt is a private claim to test (STAR gap: personal I-action, measurable result, or decision tradeoff) — never a second spoken question.
-- Do not invent employers or projects not in the inputs.
-- Do not output a canned list like "Tell me about a time you disagreed..." unless the resume/JD clearly supports that angle — still rewrite it for this candidate."""
+- Exactly one question per sectionName. Copy names exactly.
+- Each prompt: 1-2 short spoken sentences, under 35 words, ONE question.
+- followUpPrompt = private STAR claim (I-action / result / tradeoff), never a second spoken ask.
+- Do not invent employers/projects not in the inputs.
+- Culture Fit should invite a reverse question."""
 
     brief = {
         "company": str(payload.get("company") or ""),
         "role": str(payload.get("role") or ""),
         "experienceLevel": level,
         "difficulty": str(payload.get("difficulty") or "medium"),
-        "skills": payload.get("skills") or [],
-        "description": str(payload.get("description") or "")[:700],
-        "resume": str(payload.get("resume") or "")[:1600],
-        "materials": str(payload.get("materials") or "")[:800],
+        "skills": (payload.get("skills") or [])[:8],
+        "description": str(payload.get("description") or "")[:400],
+        "resume": str(payload.get("resume") or "")[:1100],
+        "materials": str(payload.get("materials") or "")[:500],
         "sections": sections,
     }
 
-    parsed = _call_llm_json(
-        model=model,
-        system_prompt=system_prompt,
-        user_payload=json.dumps(brief),
-        schema_name="behavioral_blueprint",
-        schema=_blueprint_schema(),
-        max_tokens=1000,
-        temperature=0.4,
-        timeout=14,
-    )
-    if not parsed:
-        return None
-    try:
-        blueprint = BehavioralBlueprint.model_validate(parsed)
-    except Exception:
+    blueprint = None
+    for model in plan_models:
+        parsed = _call_llm_json(
+            model=model,
+            system_prompt=system_prompt,
+            user_payload=json.dumps(brief),
+            schema_name="behavioral_blueprint",
+            schema=_blueprint_schema(),
+            max_tokens=650,
+            temperature=0.35,
+            timeout=9,
+        )
+        if not parsed:
+            continue
+        try:
+            blueprint = BehavioralBlueprint.model_validate(parsed)
+            break
+        except Exception:
+            continue
+    if blueprint is None:
         return None
 
     questions = []
@@ -321,7 +318,7 @@ def opening_behavioral_turn(payload: dict[str, Any]) -> dict[str, Any]:
     load_local_env()
     base = os.environ.get("PRACTICE_ROOM_LLM_BASE", "https://api.openai.com/v1").rstrip("/")
     configured = os.environ.get("PRACTICE_ROOM_LLM_MODEL", "gpt-4o-mini")
-    model = "llama-3.1-8b-instant" if "groq.com" in base else configured
+    _strong, model = resolve_chat_models(base, configured)
 
     role = str(payload.get("role") or "this role").strip()
     company = str(payload.get("company") or "").strip()
@@ -372,7 +369,7 @@ def _evaluate_behavioral_turn(payload: dict[str, Any]) -> tuple[dict[str, Any], 
     wrap_up_flag = bool(payload.get("wrapUpSection"))
     difficulty = str(payload.get("difficulty") or "medium").lower()
 
-    if _detect_candidate_question(answer):
+    if str(payload.get("phase") or "") == "clarify" or _detect_candidate_question(answer):
         return {
             "star_status": {"situation": False, "task": False, "action": False, "result": False},
             "pronoun_flag": "strong_i",
@@ -385,14 +382,23 @@ def _evaluate_behavioral_turn(payload: dict[str, Any]) -> tuple[dict[str, Any], 
 
     opt_out = _detect_opt_out(answer)
     if opt_out:
+        leave_now = force_transition or wrap_up_flag
         return {
             "star_status": {"situation": False, "task": False, "action": False, "result": False},
             "pronoun_flag": "strong_i",
             "red_flags": ["honest_opt_out"],
-            "next_action": "MOVE_NEXT_COMPETENCY",
-            "probe_focus": "",
-            "rubric_note": f"Candidate passed honestly in {section}.",
-            "topic_summary": f"Moved past {section} on candidate opt-out.",
+            "next_action": "MOVE_NEXT_COMPETENCY" if leave_now else "CHALLENGE_DECISION",
+            "probe_focus": "" if leave_now else f"Fresh related scenario still inside {section}",
+            "rubric_note": (
+                f"Honest pass in {section}; section time ended so transitioning."
+                if leave_now
+                else f"Honest pass in {section}; rotating to another question while time remains."
+            ),
+            "topic_summary": (
+                f"Moved past {section} on candidate opt-out."
+                if leave_now
+                else f"Opted out of one thread in {section}; staying for another question."
+            ),
         }, opt_out, False
 
     if force_transition:
@@ -420,7 +426,7 @@ def _evaluate_behavioral_turn(payload: dict[str, Any]) -> tuple[dict[str, Any], 
     load_local_env()
     base = os.environ.get("PRACTICE_ROOM_LLM_BASE", "https://api.openai.com/v1").rstrip("/")
     configured = os.environ.get("PRACTICE_ROOM_LLM_MODEL", "gpt-4o-mini")
-    fast_model = "llama-3.1-8b-instant" if "groq.com" in base else configured
+    _strong, fast_model = resolve_chat_models(base, configured)
 
     system_prompt = f"""You are a silent Shadow Evaluator (STAR Completeness & Authenticity Detector) for a behavioral interview.
 Think step-by-step in "reasoning" first (private), then return JSON with keys: reasoning, star_status, pronoun_flag, red_flags, next_action, probe_focus, rubric_note, topic_summary.
@@ -503,48 +509,72 @@ def run_behavioral_turn(payload: dict[str, Any]) -> dict[str, Any]:
     load_local_env()
     base = os.environ.get("PRACTICE_ROOM_LLM_BASE", "https://api.openai.com/v1").rstrip("/")
     configured = os.environ.get("PRACTICE_ROOM_LLM_MODEL", "gpt-4o-mini")
-    conductor_model = "llama-3.3-70b-versatile" if "groq.com" in base else configured
+    conductor_model, _fast = resolve_chat_models(base, configured)
 
     section_themes = SECTION_BANKS.get(section, SECTION_BANKS["Core Competency Scenarios"])
-    system_prompt = f"""You are a Hiring Manager conducting a behavioral interview for a {role} ({level}) role.
+    clarifying = next_action == "ANSWER_CANDIDATE_QUESTION" or clarifying
+    asked_line = str(payload.get("asked") or "").strip()
+    candidate_line = str(payload.get("answer") or "").strip()
+
+    if clarifying:
+        system_prompt = f"""You are a Hiring Manager in a live behavioral interview for a {role} ({level}) role.
+The candidate asked YOU a question or expressed confusion. Return JSON: reasoning, spoken_line, hint, internal_note.
+
+spoken_line must:
+1) Answer their doubt in plain language first (do not dodge; do not quiz them on the word).
+2) Then re-ask the interview idea simply, tied to a concrete past example from their work.
+3) End with at most ONE question.
+
+Keep it natural and brief (2-3 sentences). hint is "" unless practiceMode is "coach"."""
+        max_tokens = 240
+        temperature = 0.4
+        timeout = 10
+        max_sentences = 3
+    else:
+        system_prompt = f"""You are a hiring manager in a live behavioral interview for a {role} ({level}) role — real conversation, not a script.
 Current Section: {section} | Remaining Time: {remaining_time}s
-Shadow Evaluator Directive: {next_action} -> Focus on: {evaluation.get('probe_focus', '')}
-Pronoun Flag: {evaluation.get('pronoun_flag', 'strong_i')} | Wrap-up Flag: {wrap_up_flag}
+Shadow directive: {next_action} -> Focus: {evaluation.get('probe_focus', '')}
+Pronoun Flag: {evaluation.get('pronoun_flag', 'strong_i')} | Wrap-up: {wrap_up_flag}
 
-Use Chain-of-Thought in "reasoning" first (private), then return JSON: reasoning, spoken_line, hint, internal_note.
+Return JSON: reasoning, spoken_line, hint, internal_note.
 
-Section theme bank (pick a related angle if rotating topics; NEVER paste a bank line verbatim):
+Theme bank (inspire only — NEVER paste verbatim):
 {chr(10).join('- ' + t for t in section_themes)}
 
-In "reasoning":
-1. Name one concrete detail from their last answer (project, company, teammate, decision).
-2. Decide whether to deepen STAR on that story or rotate to another theme still inside {section}.
-3. Draft ONE spoken question that sounds like a real interviewer, not a questionnaire.
+Speak like a live interviewer:
+1. Credit ONE concrete detail from their story (project, teammate, decision) — do not paste their whole answer.
+2. Ask exactly ONE follow-up a real interviewer would ask next.
+3. Vary phrasing. Short acknowledgments only. No cheesy praise. No multi-part questions.
+4. spoken_line under ~40 words.
 
-Rules:
-1. Be interactive: credit or challenge ONE detail from their answer, then ask exactly one question.
-2. No cheesy praise ("Great job!", "Amazing story!"). Prefer "Got it," "Makes sense," "Let's dig into that."
-3. spoken_line under 35 words, at most ONE question (no multi-part).
-4. ANSWER_CANDIDATE_QUESTION: answer clearly in one sentence, then re-frame the current ask.
-5. vague_hypothetical: pull them to a concrete past event.
-6. mostly_we or PROBE_ACTION: ask what THEY personally did.
-7. PROBE_RESULT: ask for outcome, metric, or learning.
-8. CHALLENGE_DECISION: stress-test pushback, alternatives, or tradeoffs.
-9. Wrap-up or MOVE_NEXT_COMPETENCY: bridge to {next_section or 'closing'}; in Culture Fit invite reverse questions if not asked yet.
-10. nextHint is a private seed — rewrite it; never recite it word for word.
-11. hint is "" unless practiceMode is "coach"."""
+Directives:
+- vague_hypothetical → pull to a concrete past event
+- mostly_we / PROBE_ACTION → what THEY personally did
+- PROBE_RESULT → outcome, metric, or learning
+- CHALLENGE_DECISION → pushback, alternatives, tradeoffs
+- MOVE_NEXT with wrap/force → bridge to {next_section or 'closing'}
+- MOVE_NEXT with time left → fresh scenario still in {section}; do not name next section
+- nextHint is private — rewrite; never recite
+- hint is "" unless practiceMode is "coach"."""
+        max_tokens = 200
+        temperature = 0.55
+        timeout = 10
+        max_sentences = 2
 
     conductor_input = {
         "section": section,
         "nextSection": next_section,
-        "asked": str(payload.get("asked") or "")[:360],
-        "answer": str(payload.get("answer") or "")[:700],
+        "asked": asked_line[:400],
+        "candidateSaid": candidate_line[:700],
         "compressedSummary": str(payload.get("compressedSummary") or "")[:400],
         "nextHint": str(payload.get("nextSeed") or payload.get("plannedPrompt") or "")[:360],
         "practiceMode": practice_mode,
         "forceTransition": force_transition,
         "outcome": outcome,
         "sectionThemes": section_themes,
+        "nextAction": next_action,
+        "probeFocus": evaluation.get("probe_focus", ""),
+        "duty": "Answer their question first, then continue." if clarifying else "Probe interactively from their story.",
     }
 
     parsed = _call_llm_json(
@@ -553,9 +583,9 @@ Rules:
         user_payload=json.dumps(conductor_input),
         schema_name="behavioral_conductor",
         schema=_conductor_schema(),
-        max_tokens=150,
-        temperature=0.35,
-        timeout=7,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        timeout=timeout,
     )
 
     spoken = ""
@@ -563,28 +593,51 @@ Rules:
     if parsed:
         try:
             out = BehavioralConductorOutput.model_validate(parsed)
-            spoken = _short_spoken(out.spoken_line)
+            spoken = _short_spoken(out.spoken_line, max_sentences=max_sentences)
             hint = out.hint.strip() if practice_mode == "coach" else ""
         except Exception:
             spoken = ""
 
+    honest_pass = outcome in {"polite_opt_out", "conceptual_pass"}
+    leave_section = force_transition or (wrap_up_flag and (next_action == "MOVE_NEXT_COMPETENCY" or honest_pass))
     if not spoken:
-        if force_transition or next_action == "MOVE_NEXT_COMPETENCY":
+        if leave_section:
             if next_section:
                 seed = str(payload.get("nextSeed") or "").strip()
-                spoken = _short_spoken(f"Got it, let's move to {next_section}. {seed}" if seed else f"Let's move to {next_section}. Tell me about a specific situation from your recent work.")
+                bridge = "No problem at all." if outcome == "polite_opt_out" else ("That makes sense." if outcome == "conceptual_pass" else "Got it,")
+                spoken = _short_spoken(
+                    f"{bridge} Let's move to {next_section}. {seed}" if seed else f"{bridge} Let's move to {next_section}. Tell me about a specific situation from your recent work."
+                )
             else:
                 spoken = "Thank you for sharing those examples today. That wraps up our behavioral interview."
-        elif next_action == "ANSWER_CANDIDATE_QUESTION":
-            spoken = "Good question. I'm asking for a concrete example from your own past work—what you personally did and what resulted."
+        elif honest_pass:
+            bridge = "No problem at all." if outcome == "polite_opt_out" else "That makes sense."
+            spoken = f"{bridge} Different question in this section — tell me about another concrete situation that shows the same skill."
+        elif clarifying:
+            base_ask = asked_line or "a concrete example from your own past work"
+            spoken = _short_spoken(
+                f"Good question — I want a real past situation, not a hypothetical. "
+                f"Putting it simply: {base_ask[:140].rstrip('.?')}? "
+                f"What did you personally do, and what changed afterward?",
+                max_sentences=3,
+            )
+        elif next_action == "MOVE_NEXT_COMPETENCY":
+            spoken = "Got it. Staying in this section — tell me about a different situation that shows the same skill."
         elif evaluation.get("pronoun_flag") == "vague_hypothetical":
             spoken = "Tell me about a concrete time when that actually happened, rather than how you would usually handle it."
         elif next_action == "PROBE_RESULT":
             spoken = "What happened after you took that action, and what measurable result followed?"
+        elif next_action == "CHALLENGE_DECISION":
+            spoken = "If someone pushed back on that choice, how did you defend it, and what would you change now?"
         else:
-            spoken = "What was your specific role in that decision, and what part did you personally execute?"
+            focus = evaluation.get("probe_focus") or "that decision"
+            spoken = f"Got it — you mentioned {str(focus)[:80]}. What was your specific role, and what part did you personally execute?"
 
-    api_action = "advance" if ((force_transition or next_action == "MOVE_NEXT_COMPETENCY") and next_section) else ("finish" if (force_transition or next_action == "MOVE_NEXT_COMPETENCY") else "stay")
+    # Leave only on hard clock or soft wrap. Honest pass with time left stays in-section.
+    if leave_section:
+        api_action = "advance" if next_section else "finish"
+    else:
+        api_action = "stay"
 
     return {
         "sectionName": section,

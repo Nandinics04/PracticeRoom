@@ -30,4 +30,23 @@ assert.equal(report.turns?.[0]?.thinkSeconds, 2);
 assert.ok((report.delivery ?? []).some((row) => row.name === "Speaking pace"));
 assert.equal(report.pillars?.length, 4);
 assert.ok((report.overallScore ?? 0) > 0 && (report.overallScore ?? 0) <= 100);
+
+const withPass = applyMeasuredReport({
+    overallScore: 70,
+    criteria: report.criteria,
+    strengths: [],
+    improvements: [],
+    practiceTopics: [],
+    questions: [{ prompt: "Explain Redis eviction.", score: 2, note: "weak", worked: "", missing: "detail" }],
+}, [
+    {
+        sectionName: "Core concepts",
+        prompt: "Explain Redis eviction.",
+        answer: "I don't know that yet.",
+        action: "advance",
+        outcome: "polite_opt_out",
+    },
+]);
+assert.deepEqual(withPass.brushUp, ["Explain Redis eviction."]);
+assert.equal(withPass.questions?.[0]?.honestPass, true);
 console.log("delivery metrics ok");

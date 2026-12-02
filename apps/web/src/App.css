@@ -206,10 +206,39 @@ button:disabled {
     #1a1a1e;
 }
 
-.gate-brand {
-  margin: 0;
+.gate-brand,
+.gate-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0 0 0.75rem;
   font-weight: 650;
   letter-spacing: 0.04em;
+}
+
+.gate-brand .brand-logo,
+.gate-logo .brand-logo {
+  width: 2.4rem;
+  height: 2.4rem;
+  border-radius: 10px;
+  display: block;
+}
+
+.gate-brand .brand-word,
+.gate-logo .brand-word {
+  font-family: "Fraunces", serif;
+  font-size: 1.15rem;
+  letter-spacing: -0.02em;
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.brand-logo {
+  flex: 0 0 auto;
 }
 
 .gate-metrics {
@@ -516,6 +545,25 @@ textarea {
 textarea {
   min-height: 140px;
   resize: vertical;
+}
+
+/* Studio / live / report keep their own dark controls — do not inherit paper inputs. */
+.studio input,
+.studio select,
+.studio textarea,
+.live-room input,
+.live-room select,
+.live-room textarea,
+.ready-room input,
+.ready-room select,
+.ready-room textarea,
+.report-view input,
+.report-view select,
+.report-view textarea {
+  border-color: #3a3a42;
+  background: #121216;
+  color: #f4f1ea;
+  min-height: 0;
 }
 
 .sessions {
@@ -1091,16 +1139,16 @@ textarea {
   gap: 0.55rem;
 }
 
-.live-brand span {
-  display: grid;
-  place-items: center;
+.live-brand .brand-mark {
+  display: inline-flex;
+  align-items: center;
+}
+
+.live-brand .brand-logo {
   width: 2rem;
   height: 2rem;
   border-radius: 8px;
-  background: #f4f1ea;
-  color: #16161a;
-  font-size: 0.75rem;
-  font-weight: 700;
+  display: block;
 }
 
 .live-brand strong,
@@ -1604,6 +1652,28 @@ textarea {
 
 .score-layout {
   grid-template-columns: minmax(0, 1.4fr) minmax(280px, 0.8fr);
+}
+
+.brush-report {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0.6rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.brush-report label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.65rem;
+  align-items: start;
+  color: #f4f1ea;
+  line-height: 1.4;
+}
+
+.brush-report input {
+  margin-top: 0.2rem;
+  accent-color: #3dce8d;
 }
 
 .score-card,

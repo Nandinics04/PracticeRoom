@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { BrandMark } from "../BrandMark";
 import { speakAsInterviewer, unlockInterviewerVoice, watchVoiceEngine, type VoiceEngine } from "../interviewer-voice";
 import { openTurnEar } from "../turn-vad";
 import "./dashboard.css";
@@ -218,7 +219,7 @@ export function ReadyRoom({
     return (
         <div className="studio ready-room">
             <header className="studio-nav">
-                <p className="studio-brand"><span>pR</span> practiceRoom</p>
+                <p className="studio-brand"><BrandMark /></p>
                 <p className="studio-crumb">Studio / {title || "Practice"} · {round}</p>
                 <button type="button" className="back-studio" onClick={onBack}>Back to studio</button>
                 <p className={`state state-${status}`}>{status === "ready" ? "Session State: Ready" : status}</p>

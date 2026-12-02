@@ -5,7 +5,8 @@ export type InterviewType=
  | "behavioral"
  | "system_design"
  | "hr"
- | "mixed";
+ | "mixed"
+ | "skill";
 
 export type ExperienceLevel = "entry" | "mid" | "senior";
 
@@ -41,7 +42,8 @@ export type JobInterviewInput={
 export type SkillInterviewInput={
     mode: "skill";
     skills: string[];
-    interviewType: InterviewType;
+    /** Always treated as skill round; ignored if present. */
+    interviewType?: InterviewType;
     experienceLevel: ExperienceLevel;
     difficulty: Difficulty;
     durationMinutes: number;
@@ -50,7 +52,6 @@ export type SkillInterviewInput={
     materials?: string;
     persona?: InterviewerPersona;
     practiceMode?: PracticeMode;
-    codingLanguage?: CodingLanguage;
 }
 export type InterviewStatus= "draft" | "preparing" | "ready" | "live" | "completed" | "report_ready" | "failed";
 export type SessionEvent="prepare"| "plan_ready" | "start"| "end" | "report_ready" | "fail";

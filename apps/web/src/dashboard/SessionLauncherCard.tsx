@@ -80,7 +80,7 @@ export function SessionLauncherCard(props: {
     api: (input: string, init?: RequestInit) => Promise<Response>;
 }) {
     const [companies, setCompanies] = useState<string[]>([]);
-    const [open, setOpen] = useState(false);
+    const [open, setOpen] = useState(props.mode === "skill" || Boolean(props.description.trim() || props.materials.trim() || props.resumeName));
     const [companyFocus, setCompanyFocus] = useState(false);
     useEffect(() => {
         void props.api(apiUrl("/api/v1/interviews/companies")).then(async (response) => {
@@ -89,16 +89,26 @@ export function SessionLauncherCard(props: {
             }
         });
     }, [props.api]);
+    useEffect(() => {
+        if (props.mode === "skill" || props.description.trim() || props.materials.trim() || props.resumeName) {
+            setOpen(true);
+        }
+    }, [props.mode, props.description, props.materials, props.resumeName]);
     const matches = props.company.trim().length < 1 ? [] : companies.filter((name) => name.toLowerCase().includes(props.company.trim().toLowerCase())).slice(0, 6);
+    const skillMode = props.mode === "skill";
     return (
         <section className="launcher">
-            <h2>New Interview Session</h2>
-            <div className="pills">
-                {PILLS.map((pill) => (
-                    <button key={pill.id} type="button" className={props.interviewType === pill.id ? "pill on" : "pill"} onClick={() => props.onType(pill.id)}>{pill.label}</button>
-                ))}
-            </div>
-            {props.interviewType === "coding" ? (
+            <h2>{skillMode ? "Skill Practice Session" : "New Interview Session"}</h2>
+            {skillMode ? (
+                <p className="launcher-note">Introduction, then concepts on the skills you name. No interview-type rounds.</p>
+            ) : (
+                <div className="pills">
+                    {PILLS.map((pill) => (
+                        <button key={pill.id} type="button" className={props.interviewType === pill.id ? "pill on" : "pill"} onClick={() => props.onType(pill.id)}>{pill.label}</button>
+                    ))}
+                </div>
+            )}
+            {!skillMode && props.interviewType === "coding" ? (
                 <div className="language-choice">
                     <p>Which language do you want to code in?</p>
                     <div className="pills">
@@ -114,44 +124,63 @@ export function SessionLauncherCard(props: {
                 </div>
             ) : null}
             <div className="launcher-fields">
-                <label className="company-field">
-                    {props.mode === "job" ? "Company" : "Skills"}
-                    {props.mode === "job" ? (
-                        <input
-                            value={props.company}
-                            placeholder="Search a company, or type one"
-                            onFocus={() => setCompanyFocus(true)}
-                            onBlur={() => window.setTimeout(() => setCompanyFocus(false), 150)}
-                            onChange={(event) => props.onCompany(event.target.value)}
-                        />
-                    ) : (
-                        <input value={props.skills} placeholder="JavaScript, React" onChange={(event) => props.onSkills(event.target.value)} />
-                    )}
-                    {props.mode === "job" && companyFocus && matches.length > 0 ? (
-                        <ul className="suggest">
-                            {matches.map((name) => (
-                                <li key={name}><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => props.onCompany(name)}>{name}</button></li>
-                            ))}
-                        </ul>
-                    ) : null}
-                </label>
-                <label>
-                    Role
-                    <input value={props.role} onChange={(event) => props.onRole(event.target.value)} />
-                </label>
+                {skillMode ? (
+                    <label className="company-field">
+                        Skills
+                        <input value={props.skills} placeholder="JavaScript, React, System design basics" onChange={(event) => props.onSkills(event.target.value)} />
+                    </label>
+                ) : (
+                    <>
+                        <label className="company-field">
+                            Company
+                            <input
+                                value={props.company}
+                                placeholder="Search a company, or type one"
+                                onFocus={() => setCompanyFocus(true)}
+                                onBlur={() => window.setTimeout(() => setCompanyFocus(false), 150)}
+                                onChange={(event) => props.onCompany(event.target.value)}
+                            />
+                            {companyFocus && matches.length > 0 ? (
+                                <ul className="suggest">
+                                    {matches.map((name) => (
+                                        <li key={name}><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => props.onCompany(name)}>{name}</button></li>
+                                    ))}
+                                </ul>
+                            ) : null}
+                        </label>
+                        <label>
+                            Role
+                            <input value={props.role} onChange={(event) => props.onRole(event.target.value)} />
+                        </label>
+                    </>
+                )}
             </div>
-            {open ? (
+            {skillMode || open ? (
                 <div className="materials">
+                    {!skillMode ? (
+                        <>
+                            <label>
+                                Job description
+                                <textarea
+                                    rows={5}
+                                    value={props.description}
+                                    placeholder="Paste the job description, or add several practice questions from Question Banks."
+                                    onChange={(event) => props.onDescription(event.target.value)}
+                                />
+                            </label>
+                            <label>
+                                Notes for this interview
+                                <textarea rows={3} value={props.materials} placeholder="Extra topics, constraints, or Whisper name hints." onChange={(event) => props.onMaterials(event.target.value)} />
+                            </label>
+                        </>
+                    ) : (
+                        <label>
+                            Focus notes (optional)
+                            <textarea rows={3} value={props.materials} placeholder="Optional topics or examples you want covered." onChange={(event) => props.onMaterials(event.target.value)} />
+                        </label>
+                    )}
                     <label>
-                        Job requirements
-                        <input value={props.description} onChange={(event) => props.onDescription(event.target.value)} />
-                    </label>
-                    <label>
-                        Notes for this interview
-                        <textarea rows={4} value={props.materials} placeholder="Paste a job description or the topics you want. Names in the notes are passed to Whisper." onChange={(event) => props.onMaterials(event.target.value)} />
-                    </label>
-                    <label>
-                        Resume{props.interviewType === "technical" ? " (needed for a technical round)" : ""}
+                        Resume{skillMode ? " (optional, used to personalize questions)" : props.interviewType === "technical" ? " (needed for a technical round)" : ""}
                         <input type="file" accept=".txt,.md,.pdf,text/plain,application/pdf" onChange={(event) => props.onResume(event.target.files?.[0] ?? null)} />
                     </label>
                     {props.resumeName ? <p>{props.resumeName} is ready.</p> : null}
@@ -195,10 +224,16 @@ export function SessionLauncherCard(props: {
                 </div>
             ) : null}
             <div className="launcher-foot">
-                <button type="button" className="drawer" onClick={() => props.onMode(props.mode === "job" ? "skill" : "job")}>
-                    {props.mode === "job" ? "Practice a skill instead" : "Practice for a company"}
+                <button
+                    type="button"
+                    className="drawer"
+                    onClick={() => props.onMode(skillMode ? "job" : "skill")}
+                >
+                    {skillMode ? "Practice for a company" : "Practice a skill instead"}
                 </button>
-                <button type="button" className="drawer" onClick={() => setOpen((value) => !value)}>{open ? "Hide materials" : "Add a job description or resume"}</button>
+                {!skillMode ? (
+                    <button type="button" className="drawer" onClick={() => setOpen((value) => !value)}>{open ? "Hide materials" : "Add a job description or resume"}</button>
+                ) : null}
                 <button type="button" className="prepare" disabled={props.pending} onClick={props.onPrepare}>{props.pending ? "Preparing your interview…" : "Prepare Room →"}</button>
             </div>
         </section>

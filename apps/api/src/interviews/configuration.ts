@@ -62,7 +62,7 @@ if(skills.length === 0){
 }
 return{
     mode: "skill",
-    interviewType: input.interviewType,
+    interviewType: "skill",
     experienceLevel: input.experienceLevel,
     difficulty: input.difficulty,
     durationMinutes: input.durationMinutes,
@@ -72,6 +72,5 @@ return{
     materials,
     persona,
     practiceMode,
-    codingLanguage: codingLanguage(input),
 };
 }

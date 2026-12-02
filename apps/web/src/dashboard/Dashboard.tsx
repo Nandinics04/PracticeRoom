@@ -2,6 +2,7 @@ import { useState, type ComponentProps } from "react";
 import "./dashboard.css";
 import { BrushUpChecklist } from "./BrushUpChecklist";
 import { PerformanceBentoGrid, SkillPillarSummary } from "./PerformanceBentoGrid";
+import { QuestionBanksPanel, type BankQuestion } from "./QuestionBanksPanel";
 import { SavedSessionsTable } from "./SavedSessionsTable";
 import { SessionLauncherCard } from "./SessionLauncherCard";
 import { StudioNavbar } from "./StudioNavbar";
@@ -18,6 +19,9 @@ export function Dashboard(props: {
     onDelete: (id: string) => void;
     onRetake: (room: RoomSummary) => void;
     onPracticeTopic: (topic: string) => void;
+    onAddBankQuestion: (item: BankQuestion) => void;
+    onRemoveBankQuestion: (item: BankQuestion) => void;
+    onClearBankQuestions: () => void;
     launcher: ComponentProps<typeof SessionLauncherCard>;
     view: StudioView;
     onView: (view: StudioView) => void;
@@ -43,11 +47,14 @@ export function Dashboard(props: {
             <StudioNavbar view={view} onView={props.onView} brushCount={openCount} name={props.name} spokenName={props.spokenName} onSpokenName={props.onSpokenName} onSignOut={props.onSignOut} />
             {props.error ? <p className="studio-error">{props.error}</p> : null}
             {view === "banks" ? (
-                <section className="banks">
-                    <h2>Question banks</h2>
-                    <p>When you name a company and do not paste notes, public Land the Lab questions for that company are used if the company is in the list.</p>
-                    <p>When you paste notes or a resume, only those notes are read. The company list is not searched.</p>
-                </section>
+                <QuestionBanksPanel
+                    api={props.launcher.api}
+                    description={props.launcher.description}
+                    onAdd={props.onAddBankQuestion}
+                    onRemove={props.onRemoveBankQuestion}
+                    onClear={props.onClearBankQuestions}
+                    onOpenLauncher={() => props.onView("overview")}
+                />
             ) : (
                 <div className={view === "overview" ? "studio-grid" : "studio-grid single"}>
                     <div>

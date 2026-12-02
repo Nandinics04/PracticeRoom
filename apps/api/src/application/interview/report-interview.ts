@@ -19,13 +19,17 @@ export class MockReportGenerator implements ReportGenerator {
 
   export async function reportInterview(session: InterviewSession, generator: ReportGenerator): Promise<InterviewFeedback> {
     if (session.status === "report_ready" && session.feedback) {
+      // Older sessions may lack brushUp/delivery metrics — patch from the transcript.
+      if (!session.feedback.brushUp) {
+        session.feedback = applyMeasuredReport(session.feedback, session.transcript);
+      }
       return session.feedback;
     }
     if (session.status !== "completed") {
       throw new Error("Finish the interview before generating a report");
     }
     const config=session.toRecord().config;
-    const feedback = await generator.generate(session.transcript, {
+    const draft = await generator.generate(session.transcript, {
         rubric: practiceBrief({
             company: config.job?.company,
             role: config.job?.role,
@@ -41,6 +45,7 @@ export class MockReportGenerator implements ReportGenerator {
     if (session.feedback) {
       return session.feedback;
     }
+    const feedback = applyMeasuredReport(draft, session.transcript);
     session.markReportReady(feedback);
     return feedback;
   }

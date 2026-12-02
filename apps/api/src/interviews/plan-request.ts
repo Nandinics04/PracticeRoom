@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import type { ExperienceLevel, InterviewType, InterviewerPersona, JobInterviewInput, PracticeMode, SkillInterviewInput } from "@practice-room/shared-types";
 
-const interviewTypes: InterviewType[] = ["coding", "technical", "behavioral", "system_design", "hr", "mixed"];
+const interviewTypes: InterviewType[] = ["coding", "technical", "behavioral", "system_design", "hr", "mixed", "skill"];
 const levels: ExperienceLevel[] = ["entry", "mid", "senior"];
 
 type RequestBody = {
@@ -51,8 +51,14 @@ export function planFromRequest(body: RequestBody): Promise<JobInterviewInput | 
                 const skills = Array.isArray(planned.skills) ? planned.skills.map((skill) => String(skill).trim()).filter(Boolean) : [];
                 resolve({
                     mode: "skill",
-                    skills: skills.length > 0 ? skills : [interviewType === "behavioral" ? "behavioral interviews" : "the skill you named"],
-                    ...shared,
+                    skills: skills.length > 0 ? skills : ["the skill you named"],
+                    experienceLevel: shared.experienceLevel,
+                    difficulty: shared.difficulty,
+                    durationMinutes: shared.durationMinutes,
+                    persona: shared.persona,
+                    practiceMode: shared.practiceMode,
+                    resume: shared.resume,
+                    materials: shared.materials,
                 });
                 return;
             }

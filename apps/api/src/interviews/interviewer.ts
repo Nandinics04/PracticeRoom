@@ -69,7 +69,7 @@ export function firstQuestion(plan: InterviewPlan): InterviewTurn {
     const topic = plan.title?.trim() || "this role";
     return {
         sectionName: "Introduction",
-        prompt: `Hi, thanks for joining. I'll let you start us off for ${topic}. Say hello, tell me your name, and a little about yourself.`,
+        prompt: `Hi — thanks for joining today for ${topic}. I'm your interviewer. To start, could you introduce yourself briefly?`,
         done: false,
     };
 }

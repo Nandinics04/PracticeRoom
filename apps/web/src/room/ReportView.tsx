@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { BrandMark } from "../BrandMark";
+import { brushTopicLabel } from "../dashboard/brushTopic";
 
 type Figure = { name: string; score: number; detail: string; needsWork: boolean };
 type Question = {
@@ -91,7 +93,7 @@ export function ReportView({
         <div className="report-view">
             <header className="live-bar">
                 <div className="live-brand">
-                    <span>pR</span>
+                    <BrandMark showWordmark={false} />
                     <div>
                         <strong>practiceRoom</strong>
                         <p>Report / {title || "Practice"}</p>
@@ -199,12 +201,12 @@ export function ReportView({
                         <article>
                             <h2>Topics to Brush Up On</h2>
                             {(report.brushUp ?? []).length === 0 ? <p>No topic was passed honestly in this interview.</p> : (
-                                <ul>
+                                <ul className="brush-report">
                                     {report.brushUp?.map((topic) => (
                                         <li key={topic}>
                                             <label>
                                                 <input type="checkbox" checked={checked.includes(topic)} onChange={() => toggle(topic)} />
-                                                {topic}
+                                                <span>{brushTopicLabel(topic)}</span>
                                             </label>
                                         </li>
                                     ))}

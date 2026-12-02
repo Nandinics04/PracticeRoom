@@ -44,6 +44,12 @@ const rubrics: Record<InterviewType, CompetencyRubric>={
         three: "Gives one example with their action.",
         five: "Example, result, and a limit.",
     },
+    skill: {
+        competency: "Skill concept depth",
+        one: "Names the skill term with no concrete walk-through.",
+        three: "Explains the concept with one input and the result.",
+        five: "Input, result, cost or tradeoff, and when they would choose something else.",
+    },
 };
 
 export function rubricFor(interviewType: InterviewType): CompetencyRubric{

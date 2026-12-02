@@ -1,5 +1,6 @@
 import type { ReactNode, RefObject } from "react";
 import Editor from "@monaco-editor/react";
+import { BrandMark } from "../BrandMark";
 import { editorLanguage, languageLabel, readCodingProblem } from "./coding-problem";
 
 const ROUNDS: Record<string, string> = {
@@ -118,7 +119,7 @@ export function LiveStage({
         <div className="live-room">
             <header className="live-bar">
                 <div className="live-brand">
-                    <span>pR</span>
+                    <BrandMark showWordmark={false} />
                     <div>
                         <strong>practiceRoom</strong>
                         <p>{title || "Practice"} · {ROUNDS[interviewType] ?? interviewType}</p>

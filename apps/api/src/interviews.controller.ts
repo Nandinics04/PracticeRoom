@@ -1,4 +1,4 @@
-import {BadRequestException, Body, Controller, Post, Param, Get, Delete, Inject, Req, ServiceUnavailableException, UseGuards} from "@nestjs/common";
+import {BadRequestException, Body, Controller, Post, Param, Get, Delete, Inject, Query, Req, ServiceUnavailableException, UseGuards} from "@nestjs/common";
 import { SignedInGuard, type SignedRequest } from "./auth/signed-in.guard";
 import { randomUUID } from "node:crypto";
 import type { JobInterviewInput, SkillInterviewInput } from "@practice-room/shared-types";
@@ -15,6 +15,7 @@ import { McpAnswerEvaluator } from "./application/interview/answer-interview";
 import { firstQuestion } from "./interviews/interviewer";
 import type { InterviewSession } from "./interviews/interview-session";
 import { companyNames } from "./interviews/company-names";
+import { searchQuestionBank } from "./interviews/question-bank";
 import { inspectCandidateCode, runCandidateCode } from "./interviews/code-runner";
 import { repairSpokenAnswer } from "./interviews/repair-answer";
 import { transcribeAnswer } from "./interviews/transcribe-answer";
@@ -135,8 +136,14 @@ export class InterviewsController{
     @Post(":id/start")
     async start(@Req() request: SignedRequest, @Param("id") id: string){
         const session=this.store.getOwned(id, request.user.id);
-        if (session.status === "preparing" || session.status === "failed") {
+        if (session.status === "failed") {
+            throw new BadRequestException("This interview room expired or failed. Prepare a new room.");
+        }
+        if (session.status === "preparing") {
             throw new BadRequestException("The questions could not be prepared. Prepare the room again.");
+        }
+        if (session.status === "completed" || session.status === "report_ready") {
+            throw new BadRequestException("This interview already ended.");
         }
         const opening = session.interviewType === "behavioral" && session.plan?.sections[0]
             ? {
@@ -187,6 +194,13 @@ export class InterviewsController{
     @Post(":id/answer")
     async answer(@Req() request: SignedRequest, @Param("id") id: string, @Body() body: {answer?: string; code?: string; signals?: LiveSignals; fromWhisper?: boolean}){
         const session=this.store.getOwned(id, request.user.id);
+        if (session.status !== "live") {
+            throw new BadRequestException(
+                session.status === "completed" || session.status === "report_ready"
+                    ? "This interview already ended."
+                    : "This interview session is no longer live. Prepare a new room.",
+            );
+        }
         const spoken=body.answer?.trim() ?? "";
         const code=body.code?.trim() ?? "";
         const config=session?.toRecord().config;
@@ -254,6 +268,22 @@ export class InterviewsController{
     @Get("companies")
     companies() {
       return companyNames();
+    }
+    @Get("question-bank")
+    questionBank(
+        @Query("company") company?: string,
+        @Query("q") q?: string,
+        @Query("round") round?: string,
+        @Query("limit") limit?: string,
+        @Query("offset") offset?: string,
+    ) {
+        return searchQuestionBank({
+            company: company?.trim() || undefined,
+            q: q?.trim() || undefined,
+            round: round?.trim() || undefined,
+            limit: limit ? Number(limit) : 40,
+            offset: offset ? Number(offset) : 0,
+        });
     }
     @Get(":id")
     findOne(@Req() request: SignedRequest, @Param("id") id: string){

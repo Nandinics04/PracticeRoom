@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { NotFoundException } from "@nestjs/common";
 import { InterviewSession, type SessionRecord } from "./interview-session";
 import { summarizeInterview } from "./interview-summary";
+import { applySessionExpiry } from "./session-expiry";
 import type { SessionRepository } from "./session-repository";
 
 export class SqliteSessionStore implements SessionRepository {
@@ -40,13 +41,25 @@ export class SqliteSessionStore implements SessionRepository {
   listOwned(ownerId: string) {
     return this.rows()
       .filter((row) => row.session.ownerId === ownerId)
-      .map((row) => summarizeInterview(row.id, row.session));
+      .map((row) => {
+        const before = row.session.status;
+        applySessionExpiry(row.session);
+        if (row.session.status !== before) {
+          this.save(row.id, row.session);
+        }
+        return summarizeInterview(row.id, row.session);
+      });
   }
 
   getOwned(id: string, ownerId: string): InterviewSession {
     const session = this.get(id);
     if (session.ownerId !== ownerId) {
       throw new NotFoundException(`Interview ${id} was not found`);
+    }
+    const before = session.status;
+    applySessionExpiry(session);
+    if (session.status !== before) {
+      this.save(id, session);
     }
     return session;
   }

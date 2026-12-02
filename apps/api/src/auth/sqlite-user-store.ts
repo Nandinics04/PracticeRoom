@@ -4,8 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PracticeAccount } from "@practice-room/shared-types";
 import { EmailAlreadyUsed, type AccountProfile, type NewAccount, type UserRepository } from "./user-repository";
-
-const SESSION_DAYS = 14;
+import { authSessionMs } from "./session-ttl";
 
 type UserRow = {
     id: string;
@@ -73,23 +72,37 @@ export class SqliteUserStore implements UserRepository {
     }
 
     openSession(userId: string): string {
+        this.purgeExpired();
         const token = randomUUID();
-        const expires = Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000;
+        const expires = Date.now() + authSessionMs();
         this.db.prepare("INSERT INTO auth_sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
             .run(digest(token), userId, expires);
         return token;
     }
 
     findByToken(token: string): PracticeAccount | null {
-        const row = this.db.prepare(`SELECT users.* FROM auth_sessions
+        this.purgeExpired();
+        const hash = digest(token);
+        const now = Date.now();
+        const row = this.db.prepare(`SELECT users.*, auth_sessions.expires_at AS expires_at FROM auth_sessions
             JOIN users ON users.id = auth_sessions.user_id
             WHERE auth_sessions.token_hash = ? AND auth_sessions.expires_at > ?`)
-            .get(digest(token), Date.now()) as UserRow | undefined;
-        return row ? toAccount(row) : null;
+            .get(hash, now) as (UserRow & { expires_at: number }) | undefined;
+        if (!row) {
+            return null;
+        }
+        // Sliding expiry: keep active users signed in, still bounded by one TTL window from now.
+        this.db.prepare("UPDATE auth_sessions SET expires_at = ? WHERE token_hash = ?")
+            .run(now + authSessionMs(), hash);
+        return toAccount(row);
     }
 
     revoke(token: string): void {
         this.db.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").run(digest(token));
+    }
+
+    private purgeExpired(): void {
+        this.db.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?").run(Date.now());
     }
 
     saveProfile(id: string, profile: AccountProfile): PracticeAccount {

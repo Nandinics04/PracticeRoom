@@ -69,17 +69,33 @@ type ModelLine = {
 };
 
 export function askModel(request: Record<string, unknown>): Promise<ModelLine> {
-  return callRoom<ModelLine>("reply", request, 12000);
+  // Shadow (8b) + Conductor (70b) need headroom; 12s was timing out into scripted fallbacks.
+  return callRoom<ModelLine>("reply", request, 28000);
 }
 
 function optedOut(answer: string) {
   const text = answer.toLowerCase();
+  if (asksClarify(answer)) {
+    return false;
+  }
   const cues = ["don't know", "dont know", "do not know", "don't remember", "do not remember", "dont remember", "not sure", "haven't used", "have not used", "brush up", "i'll work on it", "skip this", "next question", "other question", "already answered", "ask me the", "move on"];
   if (!cues.some((cue) => text.includes(cue))) {
     return false;
   }
   const explained = /\bbut\b|conceptually|the idea|it works|works by/.test(text);
   return !(explained && text.trim().split(/\s+/).length >= 12);
+}
+
+/** Candidate is asking the interviewer to explain / rephrase — not opting out. */
+function asksClarify(answer: string) {
+  const text = answer.toLowerCase().replace(/[^a-z'\s?]/g, " ").replace(/\s+/g, " ").trim();
+  const cues = [
+    "didn't understand", "didnt understand", "did not understand", "don't understand", "dont understand", "do not understand",
+    "i don't get", "i dont get", "not get it", "confused", "what do you mean", "what does that mean", "what does",
+    "can you explain", "could you explain", "please explain", "explain the question", "rephrase", "say that again",
+    "repeat the question", "can you repeat", "what was the question", "what are you asking", "clarify",
+  ];
+  return cues.some((cue) => text.includes(cue));
 }
 
 function sectionBudgetMs(plan: InterviewPlan, cursor: InterviewCursor, _interviewType: string) {
@@ -89,16 +105,6 @@ function sectionBudgetMs(plan: InterviewPlan, cursor: InterviewCursor, _intervie
   }
   const minutes = plan.sections[cursor.sectionIndex]?.minutes ?? 5;
   return Math.max(1, minutes) * 60 * 1000;
-}
-
-function cumulativeSectionWindow(plan: InterviewPlan, sectionIndex: number): { startSec: number; endSec: number; allocatedSec: number } {
-  const introSec = (plan.introMinutes ?? 0) * 60;
-  let startSec = introSec;
-  for (let i = 0; i < sectionIndex; i += 1) {
-    startSec += Math.max(1, plan.sections[i]?.minutes ?? 0) * 60;
-  }
-  const allocatedSec = Math.max(60, (plan.sections[sectionIndex]?.minutes ?? 5) * 60);
-  return { startSec, endSec: startSec + allocatedSec, allocatedSec };
 }
 
 function nextSectionName(plan: InterviewPlan, cursor: InterviewCursor) {
@@ -124,19 +130,29 @@ function isBehavioralScript(text: string) {
   ].some((cue) => lowered.includes(cue));
 }
 
+function sameish(left: string, right: string) {
+  const norm = (value: string) => value.toLowerCase().replace(/\s+/g, " ").trim();
+  const a = norm(left);
+  const b = norm(right);
+  if (!a || !b) {
+    return false;
+  }
+  return a === b || a.includes(b.slice(0, 40)) || b.includes(a.slice(0, 40));
+}
+
 function safeSeed(seed: string, interviewType: string | undefined) {
   const kind = interviewType ?? "";
   if (!seed.trim()) {
     return "";
   }
-  if (["technical", "coding", "system_design"].includes(kind) && isBehavioralScript(seed)) {
+  if (["technical", "coding", "system_design", "skill"].includes(kind) && isBehavioralScript(seed)) {
     return "";
   }
   return seed;
 }
 
 function typeFallback(interviewType: string | undefined, section: string, role: string, company: string) {
-  const seat = [role, company].filter(Boolean).join(" at ") || "this role";
+  const seat = [role, company].filter(Boolean).join(" at ") || "this skill";
   if (interviewType === "system_design") {
     return `For ${seat}, which requirement would you lock first, and why?`;
   }
@@ -148,6 +164,9 @@ function typeFallback(interviewType: string | undefined, section: string, role: 
   }
   if (interviewType === "hr") {
     return `What draws you to ${seat}?`;
+  }
+  if (interviewType === "skill" || section.toLowerCase().includes("skill")) {
+    return `Take one core concept in ${seat}. On one concrete input, what happens, and what does it cost?`;
   }
   if (section.toLowerCase().includes("core")) {
     return `Take one concept from your ${seat} work. On one concrete input, what happens, and what does it cost?`;
@@ -180,7 +199,7 @@ async function personalize(seed: string, section: string, answer: string, contex
       allowStay: false,
     });
     const spoken = line.prompt?.trim() || "";
-    if (!spoken || (["technical", "coding", "system_design"].includes(kind) && isBehavioralScript(spoken))) {
+    if (!spoken || (["technical", "coding", "system_design", "skill"].includes(kind) && isBehavioralScript(spoken))) {
       return fallback;
     }
     return spoken;
@@ -220,24 +239,19 @@ export class McpAnswerEvaluator implements AnswerEvaluator {
     );
     const nextSeedSafe = safeSeed(cursor.preparedNext || sectionSeed(plan, nextIndex), kind);
 
-    // Technical & Behavioral interviews: Shadow Evaluator + Conductor locked to cumulative section clock.
-    if ((kind === "technical" || kind === "behavioral") && !greeting) {
-      const paused = Math.max(0, context.signals?.pausedMs ?? 0);
-      const totalElapsedSec = context.startedAt
-        ? Math.max(0, Math.floor((Date.now() - Date.parse(context.startedAt) - paused) / 1000))
-        : Math.floor(sectionElapsed / 1000);
-      const window = cumulativeSectionWindow(plan, cursor.sectionIndex);
-      const allocatedSeconds = window.allocatedSec;
-      const elapsedSeconds = context.startedAt
-        ? Math.max(0, totalElapsedSec - window.startSec)
-        : Math.floor(sectionElapsed / 1000);
-      const wrapUpSection = elapsedSeconds >= allocatedSeconds * 0.8 && totalElapsedSec < window.endSec;
-      const forceTransition = totalElapsedSec >= window.endSec;
+    // Technical, skill & Behavioral: Shadow + Conductor. Section clock = when THIS section started (not cumulative intro math).
+    if ((kind === "technical" || kind === "skill" || kind === "behavioral") && !greeting) {
+      const allocatedSeconds = Math.max(60, Math.floor(budget / 1000));
+      const elapsedSeconds = Math.floor(sectionElapsed / 1000);
+      const wrapUpSection = elapsedSeconds >= Math.floor(allocatedSeconds * 0.8) && !overTime;
+      const forceTransition = overTime;
       const rotateTopicInSection = !forceTransition && !wrapUpSection && replies >= 2;
+      const askedLive = (context.asked ?? "").trim();
+      const clarify = asksClarify(answer);
       const line = await askModel({
         section: currentSection,
         answer,
-        asked: context.asked ?? "",
+        asked: askedLive,
         plannedPrompt: currentSeed,
         nextSection: nextName,
         nextSeed: nextSeedSafe,
@@ -248,7 +262,7 @@ export class McpAnswerEvaluator implements AnswerEvaluator {
         persona: context.persona ?? "recruiter",
         practiceMode: context.practiceMode ?? "real",
         probes: replies,
-        phase: "reply",
+        phase: clarify ? "clarify" : "reply",
         interviewType: kind,
         skills: context.skills ?? [],
         difficulty: context.difficulty ?? "",
@@ -261,21 +275,55 @@ export class McpAnswerEvaluator implements AnswerEvaluator {
         elapsedSeconds,
         allocatedSeconds,
         wrapUpSection,
-        forceTransition,
-        rotateTopicInSection,
-        allowStay: !forceTransition && replies < 2,
+        forceTransition: clarify ? false : forceTransition,
+        rotateTopicInSection: clarify ? false : rotateTopicInSection,
+        allowStay: true,
+        forceStayInSection: clarify || (!forceTransition && !optedOut(answer) && replies < 3),
       });
-      let action: TurnAction = forceTransition
+      const honestPass = line.outcome === "polite_opt_out" || line.outcome === "conceptual_pass" || optedOut(answer);
+      const leaveAfterPass = honestPass && (forceTransition || wrapUpSection);
+      let action: TurnAction = (forceTransition || leaveAfterPass) && !clarify
         ? (nextName ? "advance" : "finish")
         : (line.action === "advance" || line.action === "finish" ? line.action : "stay");
-      if (!forceTransition && !wrapUpSection && action === "advance" && line.outcome !== "polite_opt_out" && line.outcome !== "conceptual_pass") {
-        // Keep the interview paced to the section's allocated minutes by rotating to a new topic in this section.
+      let prompt = line.prompt;
+      if (clarify) {
         action = "stay";
+        if (!prompt.trim() || /let'?s move to|next section/i.test(prompt)) {
+          const base = askedLive || currentSeed || typeFallback(kind, currentSection, context.role ?? "", context.company ?? "");
+          prompt = kind === "behavioral"
+            ? `No problem — in plain words, I want a concrete past example from your work. Putting it simply: ${base} What did you personally do, and what changed?`
+            : `No problem — I'll say it more simply. ${base} Using one concrete example from your work, what happens first?`;
+        }
+      } else if (honestPass && !leaveAfterPass) {
+        // Section still has time — stay and ask a different question in the same section.
+        action = "stay";
+        const leftSection = /let'?s move to|moving (on )?to|next section|that completes/i.test(prompt);
+        if (leftSection || !prompt.trim() || (askedLive && sameish(prompt, askedLive))) {
+          const bridge = line.outcome === "conceptual_pass" ? "That makes sense." : "No problem at all.";
+          const alt = typeFallback(kind, currentSection, context.role ?? "", context.company ?? "");
+          prompt = `${bridge} Different question in ${currentSection}. ${alt}`;
+        }
+      } else if (leaveAfterPass) {
+        action = nextName ? "advance" : "finish";
+        const nextSpoken = await personalize(nextSeedSafe || currentSeed, nextName || "Next", answer, context, prior);
+        const bridge = line.outcome === "conceptual_pass" ? "That makes sense." : "No problem at all.";
+        prompt = nextName ? `${bridge} Let's move to ${nextName}. ${nextSpoken}` : `${bridge} ${nextSpoken}`;
+      } else if (!forceTransition && !wrapUpSection && action === "advance") {
+        // Time remains — stay in section. Do NOT re-ask the original seed (that felt "unsynced").
+        action = "stay";
+        const transitionCue = /let'?s move to|moving (on )?to|next section|wrap(?:ping)? up|that completes/i.test(prompt);
+        if (transitionCue || !prompt.trim() || (askedLive && prompt.trim() === currentSeed.trim())) {
+          prompt = typeFallback(kind, currentSection, context.role ?? "", context.company ?? "");
+        }
       }
       if (action === "advance" && !nextName) {
         action = "finish";
       }
-      let prompt = line.prompt;
+      if (action === "advance" && forceTransition && !honestPass) {
+        // Hard section leave: speak the next section's question, not a leftover probe from this section.
+        const nextSpoken = await personalize(nextSeedSafe || currentSeed, nextName || currentSection, answer, context, prior);
+        prompt = nextName ? `Let's move to ${nextName}. ${nextSpoken}` : nextSpoken;
+      }
       if (kind === "technical" && isBehavioralScript(prompt)) {
         prompt = typeFallback(kind, action === "advance" && nextName ? nextName : currentSection, context.role ?? "", context.company ?? "");
       }
@@ -287,13 +335,13 @@ export class McpAnswerEvaluator implements AnswerEvaluator {
           action,
           prompt,
           hint: line.hint ?? "",
-          resetReplies: action !== "stay" || rotateTopicInSection,
+          resetReplies: action !== "stay" || rotateTopicInSection || (honestPass && !leaveAfterPass),
           preparedNext,
           topicSummary: line.topicSummary,
           rubricNote: line.rubricNote,
           starStatus: line.starStatus,
         }),
-        outcome: line.outcome,
+        outcome: line.outcome ?? (optedOut(answer) ? "polite_opt_out" : undefined),
       };
     }
 

@@ -104,10 +104,10 @@ def has_behavioral_drift(text: str) -> bool:
     return any(phrase in lowered for phrase in FORBIDDEN_TECHNICAL_PHRASES)
 
 
-def _short_spoken(value: str) -> str:
+def _short_spoken(value: str, max_sentences: int = 2) -> str:
     text = " ".join(value.split()).strip()
     parts = re.findall(r"[^.!?]+[.!?]+|[^.!?]+$", text)
-    return " ".join(part.strip() for part in parts[:2]).strip()
+    return " ".join(part.strip() for part in parts[:max_sentences]).strip()
 
 
 def _reply_text(message: dict[str, Any]) -> str:
@@ -121,6 +121,33 @@ def _reply_text(message: dict[str, Any]) -> str:
         if part and str(part).strip():
             return str(part).strip()
     return ""
+
+
+def resolve_chat_models(base: str, configured: str) -> tuple[str, str]:
+    """Return (strong/live, fast) model ids. Prefer the configured Groq catalog (often openai/gpt-oss-*)."""
+    configured = (configured or "").strip() or "gpt-4o-mini"
+    if "groq.com" not in base:
+        return configured, configured
+    if "gpt-oss" in configured:
+        strong = configured
+        fast = "openai/gpt-oss-20b" if "120b" in configured else configured
+        return strong, fast
+    # Keep classic llama ids only when the user explicitly configured them.
+    if configured.startswith("llama") or "llama" in configured:
+        return configured, "llama-3.1-8b-instant"
+    return configured, configured
+
+
+def _fallback_models(base: str, current: str) -> list[str]:
+    strong, fast = resolve_chat_models(base, os.environ.get("PRACTICE_ROOM_LLM_MODEL", current))
+    ordered = [current, strong, fast, "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in ordered:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 def _call_llm_json(
@@ -148,8 +175,14 @@ def _call_llm_json(
         ],
     }
     use_json_object = "groq.com" in base
-    for attempt in range(2):
+    candidates = _fallback_models(base, model)
+    for index, candidate in enumerate(candidates):
+        body["model"] = candidate
         attempt_body = dict(body)
+        # gpt-oss on Groq needs reasoning_effort; json_object alone often 400s.
+        if "gpt-oss" in candidate:
+            attempt_body["reasoning_effort"] = "low"
+            attempt_body["max_tokens"] = max(int(max_tokens), 320)
         if use_json_object:
             attempt_body["response_format"] = {"type": "json_object"}
         request = urllib.request.Request(
@@ -177,11 +210,12 @@ def _call_llm_json(
             if error.code == 400 and use_json_object and ("response_format" in detail or "json" in detail.lower()):
                 use_json_object = False
                 continue
-            if attempt == 0 and error.code in (400, 404) and body["model"] != "llama-3.1-8b-instant":
-                body["model"] = "llama-3.1-8b-instant"
+            if error.code in (400, 404) and index + 1 < len(candidates):
                 continue
             return None
         except (TimeoutError, urllib.error.URLError, json.JSONDecodeError, KeyError, IndexError, TypeError):
+            if index + 1 < len(candidates):
+                continue
             return None
     return None
 
@@ -261,12 +295,126 @@ def _conductor_schema() -> dict[str, Any]:
     }
 
 
+def plan_skill_interview(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """One content section after intro: Skill concepts for the named skills."""
+    load_local_env()
+    base = os.environ.get("PRACTICE_ROOM_LLM_BASE", "https://api.openai.com/v1").rstrip("/")
+    configured = os.environ.get("PRACTICE_ROOM_LLM_MODEL", "gpt-4o-mini")
+    strong, fast = resolve_chat_models(base, configured)
+    plan_models = [fast] if fast == strong else [fast, strong]
+
+    level = str(payload.get("experienceLevel") or "mid")
+    difficulty = str(payload.get("difficulty") or "medium")
+    calibration = difficulty_guidance(level, difficulty)
+    skills = [str(skill).strip() for skill in (payload.get("skills") or []) if str(skill).strip()]
+    topic = ", ".join(skills[:6]) or str(payload.get("topic") or "the skill")
+    sections = [str(s) for s in (payload.get("sections") or ["Skill concepts"])]
+    section_name = sections[0] if sections else "Skill concepts"
+
+    system_prompt = f"""You are a skill-depth interviewer.
+Build one concept question for a skill practice round (introduction is handled separately).
+Return JSON only matching the schema.
+
+Calibration:
+{calibration}
+
+Rules:
+1. Focus only on these skills: {topic}.
+2. Write exactly 1 question for sectionName "{section_name}".
+3. Ask for a concept walk-through with one concrete input, the result, and a cost or tradeoff.
+4. Use the resume only to personalize examples; do not invent tools not present.
+5. NEVER use behavioral STAR prompts.
+6. followUpPrompt is a private claim (never read aloud).
+7. Prompt: ONE spoken question, 1-2 short sentences."""
+
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "hooks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "section": {"type": "string"},
+                        "topic": {"type": "string"},
+                        "source": {"type": "string", "enum": ["resume", "jd", "skills"]},
+                        "claim_to_probe": {"type": "string"},
+                    },
+                    "required": ["section", "topic", "source", "claim_to_probe"],
+                },
+            },
+            "questions": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "sectionName": {"type": "string"},
+                        "prompt": {"type": "string"},
+                        "followUpPrompt": {"type": "string"},
+                    },
+                    "required": ["sectionName", "prompt", "followUpPrompt"],
+                },
+            },
+        },
+        "required": ["hooks", "questions"],
+    }
+
+    brief = {
+        "skills": skills[:8],
+        "experienceLevel": level,
+        "difficulty": difficulty,
+        "persona": str(payload.get("persona") or "recruiter"),
+        "resume": str(payload.get("resume") or "")[:1100],
+        "materials": str(payload.get("materials") or "")[:500],
+        "sections": [section_name],
+    }
+
+    for model in plan_models:
+        parsed = _call_llm_json(
+            model=model,
+            system_prompt=system_prompt,
+            user_payload=json.dumps(brief),
+            schema_name="skill_blueprint",
+            schema=schema,
+            max_tokens=350,
+            temperature=0.3,
+            timeout=9,
+        )
+        if not parsed:
+            continue
+        questions = parsed.get("questions") or []
+        if not questions:
+            continue
+        prompt = str(questions[0].get("prompt") or "").strip()
+        follow = str(questions[0].get("followUpPrompt") or "").strip()
+        if not prompt or has_behavioral_drift(prompt):
+            continue
+        return {
+            "questions": [{
+                "sectionName": section_name,
+                "prompt": _short_spoken(prompt),
+                "followUpPrompt": follow or f"Claim to test: they can apply {topic} on a concrete input with a cost.",
+            }],
+            "hooks": parsed.get("hooks") or [],
+        }
+    return None
+
+
 def plan_technical_interview(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Parse Resume + JD + Role + Level into a structured Technical Blueprint (hooks + 3 section questions)."""
     load_local_env()
     base = os.environ.get("PRACTICE_ROOM_LLM_BASE", "https://api.openai.com/v1").rstrip("/")
     configured = os.environ.get("PRACTICE_ROOM_LLM_MODEL", "gpt-4o-mini")
-    model = "llama-3.3-70b-versatile" if "groq.com" in base else configured
+    strong, fast = resolve_chat_models(base, configured)
+    # Prefer the fast sibling for prepare latency; fall back to strong once if needed.
+    plan_models = [fast] if fast == strong else [fast, strong]
 
     level = str(payload.get("experienceLevel") or "mid")
     difficulty = str(payload.get("difficulty") or "medium")
@@ -275,20 +423,20 @@ def plan_technical_interview(payload: dict[str, Any]) -> dict[str, Any] | None:
 
     system_prompt = f"""You are a senior technical interview architect.
 Build a structured Technical Interview Blueprint from the candidate's form inputs.
-Return JSON only matching the schema.
+Return JSON only matching the schema. Be concise.
 
 Calibration:
 {calibration}
 
 Rules:
-1. Extract 3 to 4 concrete technical hooks from the resume, job description, and skills. Each hook must name a specific system, technology, or requirement from the inputs (never invent employers or tools not present).
-2. Write exactly 3 questions matching these exact sectionNames in order: {sections}.
-   - Background: Pick ONE concrete system/project from the resume (or skills if no resume) and ask ONE focused question about its architecture, data flow, or design choice.
-   - Core concepts: Ask ONE deep fundamental/mechanism question grounded in their skills/stack with a concrete scenario or input/cost.
-   - Follow-ups: Take ONE requirement from the job description/role and ask how they would handle an incomplete detail, bottleneck, or failure mode.
-3. Strict One-Question-Per-Turn Rule: Each prompt must ask AT MOST ONE clear question (1-2 short sentences, natural spoken English). Do NOT stack multi-part questions.
-4. NEVER use behavioral STAR prompts ("tell me about a time", "disagreed with", "team look like", "looking back", "project you owned").
-5. followUpPrompt is a private claim to probe if their answer is vague (never read aloud)."""
+1. Extract 2 to 3 concrete technical hooks from resume/JD/skills (never invent tools not present).
+2. Write exactly 3 questions for sectionNames in order: {sections}.
+   - Background: one resume system — architecture/data flow/design choice.
+   - Core concepts: one stack fundamental with a concrete input/cost.
+   - Follow-ups: one JD/role requirement under missing detail or failure.
+3. Each prompt: ONE spoken question, 1-2 short sentences.
+4. NEVER use behavioral STAR prompts.
+5. followUpPrompt is a private claim (never read aloud)."""
 
     brief = {
         "company": str(payload.get("company") or ""),
@@ -296,28 +444,33 @@ Rules:
         "experienceLevel": level,
         "difficulty": difficulty,
         "persona": str(payload.get("persona") or "recruiter"),
-        "skills": payload.get("skills") or [],
-        "description": str(payload.get("description") or "")[:600],
-        "resume": str(payload.get("resume") or "")[:1600],
-        "materials": str(payload.get("materials") or "")[:800],
+        "skills": (payload.get("skills") or [])[:8],
+        "description": str(payload.get("description") or "")[:400],
+        "resume": str(payload.get("resume") or "")[:1100],
+        "materials": str(payload.get("materials") or "")[:500],
         "sections": sections,
     }
 
-    parsed = _call_llm_json(
-        model=model,
-        system_prompt=system_prompt,
-        user_payload=json.dumps(brief),
-        schema_name="technical_blueprint",
-        schema=_planner_schema(),
-        max_tokens=900,
-        temperature=0.35,
-        timeout=14,
-    )
-    if not parsed:
-        return None
-    try:
-        blueprint = TechnicalBlueprint.model_validate(parsed)
-    except Exception:
+    blueprint = None
+    for model in plan_models:
+        parsed = _call_llm_json(
+            model=model,
+            system_prompt=system_prompt,
+            user_payload=json.dumps(brief),
+            schema_name="technical_blueprint",
+            schema=_planner_schema(),
+            max_tokens=550,
+            temperature=0.3,
+            timeout=9,
+        )
+        if not parsed:
+            continue
+        try:
+            blueprint = TechnicalBlueprint.model_validate(parsed)
+            break
+        except Exception:
+            continue
+    if blueprint is None:
         return None
 
     questions = []
@@ -364,18 +517,38 @@ def _detect_opt_out(answer: str) -> str:
 
 
 def _detect_candidate_question(answer: str) -> bool:
-    text = re.sub(r"[^a-z\s?]", " ", answer.lower())
+    raw = answer.strip()
+    if not raw:
+        return False
+    text = re.sub(r"[^a-z'\s?]", " ", raw.lower())
     text = re.sub(r"\s+", " ", text).strip()
     cues = (
         "what does", "what do you mean", "what that means", "what this means", "what it means",
-        "meaning of", "can you explain", "could you explain", "please explain", "elaborate",
+        "what is it mean", "what is the meaning", "mean of", "meaning of",
+        "can you explain", "could you explain", "please explain", "explain me", "explain the question",
+        "elaborate", "rephrase", "say that again", "say it again", "say again",
         "dont understand", "do not understand", "didnt understand", "did not understand",
-        "not understand", "i dont get", "what are you asking", "which question",
-        "what question", "can you repeat", "repeat the question", "clarify",
+        "didn't understand", "don't understand", "not understand",
+        "i dont get", "i don't get", "i do not get", "i am confused", "im confused", "i'm confused",
+        "i have a doubt", "my doubt", "my question is", "one question", "quick question",
+        "what are you asking", "which question", "what question", "what was the question",
+        "ask again", "can you repeat", "repeat the question", "clarify", "give an example",
+        "can you give", "could you give", "how do you mean", "sorry what",
     )
     if any(cue in text for cue in cues):
         return True
-    return text.endswith("?") and len(text.split()) <= 18
+    if "?" not in raw:
+        return False
+    words = text.replace("?", " ").split()
+    if not words or len(words) > 45:
+        return False
+    starters = {
+        "what", "why", "how", "which", "where", "when", "who", "can", "could",
+        "would", "should", "is", "are", "do", "does", "did", "am", "may",
+    }
+    if words[0] in starters:
+        return True
+    return any(token in {"mean", "means", "meaning", "explain", "clarify", "doubt", "question", "example"} for token in words)
 
 
 def _shadow_evaluator_node(state: TechnicalTurnState) -> TechnicalTurnState:
@@ -385,8 +558,9 @@ def _shadow_evaluator_node(state: TechnicalTurnState) -> TechnicalTurnState:
     probes = int(payload.get("probes") or 0)
     force_transition = bool(payload.get("forceTransition"))
     wrap_up_section = bool(payload.get("wrapUpSection"))
+    phase = str(payload.get("phase") or "reply")
 
-    if _detect_candidate_question(answer):
+    if phase == "clarify" or _detect_candidate_question(answer):
         return {
             "clarifying": True,
             "outcome": "",
@@ -402,6 +576,8 @@ def _shadow_evaluator_node(state: TechnicalTurnState) -> TechnicalTurnState:
 
     opt_out = _detect_opt_out(answer)
     if opt_out:
+        # Time left → rotate to another question in THIS section. Time up → leave section.
+        leave_now = force_transition or wrap_up_section
         return {
             "clarifying": False,
             "outcome": opt_out,
@@ -409,9 +585,17 @@ def _shadow_evaluator_node(state: TechnicalTurnState) -> TechnicalTurnState:
                 "score": 3 if opt_out == "conceptual_pass" else 2,
                 "signal_detected": opt_out,
                 "next_action": "MOVE_NEXT_TOPIC",
-                "target_claim": "",
-                "rubric_note": f"Candidate passed honestly ({opt_out}) in {section}.",
-                "topic_summary": f"Opted out in {section}; moving forward.",
+                "target_claim": "" if leave_now else f"Fresh technical angle still inside {section}",
+                "rubric_note": (
+                    f"Honest pass in {section}; section time ended so transitioning."
+                    if leave_now
+                    else f"Honest pass in {section}; rotating to another question while time remains."
+                ),
+                "topic_summary": (
+                    f"Opted out in {section}; leaving section."
+                    if leave_now
+                    else f"Opted out of one thread in {section}; staying for another question."
+                ),
             },
         }
 
@@ -446,7 +630,7 @@ def _shadow_evaluator_node(state: TechnicalTurnState) -> TechnicalTurnState:
     load_local_env()
     base = os.environ.get("PRACTICE_ROOM_LLM_BASE", "https://api.openai.com/v1").rstrip("/")
     configured = os.environ.get("PRACTICE_ROOM_LLM_MODEL", "gpt-4o-mini")
-    fast_model = "llama-3.1-8b-instant" if "groq.com" in base else configured
+    _strong, fast_model = resolve_chat_models(base, configured)
 
     system_prompt = """You are a silent Shadow Evaluator for a live technical interview.
 Evaluate the candidate's latest answer and return JSON only.
@@ -485,17 +669,42 @@ Never invent facts not in the answer. Keep rubric_note and topic_summary to one 
     )
     if parsed:
         try:
+            # Coerce flaky gpt-oss fields before strict validation.
+            raw_score = parsed.get("score", 3)
+            try:
+                score = int(raw_score)
+            except (TypeError, ValueError):
+                score = 3
+            parsed["score"] = min(5, max(1, score))
+            signal = parsed.get("signal_detected")
+            if not isinstance(signal, str) or len(signal.strip()) < 3:
+                parsed["signal_detected"] = "answer_review"
+            if not isinstance(parsed.get("target_claim"), str):
+                parsed["target_claim"] = str(parsed.get("target_claim") or "")[:220]
+            for key in ("rubric_note", "topic_summary"):
+                value = parsed.get(key)
+                if not isinstance(value, str) or len(value.strip()) < 5:
+                    parsed[key] = f"Reviewed {section} response."
+            action = str(parsed.get("next_action") or "PROBE_DEEPER")
+            allowed = {"PROBE_DEEPER", "PIVOT_HARDER", "GIVE_HINT", "MOVE_NEXT_TOPIC", "ANSWER_CANDIDATE_QUESTION"}
+            parsed["next_action"] = action if action in allowed else "PROBE_DEEPER"
             validated = ShadowEvaluation.model_validate(parsed)
             eval_dict = validated.model_dump()
-            if probes >= 2 and eval_dict["next_action"] in ("PROBE_DEEPER", "GIVE_HINT"):
-                eval_dict["next_action"] = "MOVE_NEXT_TOPIC"
+            # Only force a topic change after several probes AND a strong score — never after one long answer.
+            if probes >= 3 and eval_dict.get("score", 0) >= 4 and eval_dict["next_action"] in ("PROBE_DEEPER", "GIVE_HINT"):
+                eval_dict["next_action"] = "PIVOT_HARDER"
             return {"clarifying": False, "outcome": "", "evaluation": eval_dict}
         except Exception:
             pass
 
-    # Deterministic fallback if fast model failed/timed out
+    # Deterministic fallback if fast model failed/timed out — stay interactive inside the section.
     word_count = len(answer.split())
-    next_action = "MOVE_NEXT_TOPIC" if (probes >= 2 or word_count >= 45) else "PROBE_DEEPER"
+    if probes >= 3 and word_count >= 40:
+        next_action = "PIVOT_HARDER"
+    elif word_count >= 25:
+        next_action = "PROBE_DEEPER"
+    else:
+        next_action = "GIVE_HINT" if word_count < 12 else "PROBE_DEEPER"
     return {
         "clarifying": False,
         "outcome": "",
@@ -530,55 +739,110 @@ def _conductor_node(state: TechnicalTurnState) -> TechnicalTurnState:
         "bar_raiser": "Direct, analytical, probes ownership, numbers, and tradeoffs.",
     }.get(persona, "Neutral, professional, concise.")
 
+    outcome = str(state.get("outcome") or "")
+    opted_out = outcome in {"polite_opt_out", "conceptual_pass"}
+    leave_after_pass = opted_out and (force_transition or wrap_up_section)
     transition_directive = ""
-    if force_transition and next_section:
+    if opted_out and not leave_after_pass:
+        transition_directive = (
+            f"HONEST PASS WITH TIME LEFT: Say a brief 'no problem', then ask a DIFFERENT technical question "
+            f"still inside {section} (new mechanism, failure mode, cost, or edge case). "
+            "Do NOT name the next section. Do NOT re-ask the skipped question."
+        )
+    elif leave_after_pass and next_section:
+        transition_directive = (
+            f"HONEST PASS + SECTION TIME UP: Acknowledge briefly, then transition into {next_section} "
+            "using nextHint (rewrite; do not recite)."
+        )
+    elif leave_after_pass and not next_section:
+        transition_directive = "HONEST PASS / INTERVIEW COMPLETE: Thank the candidate concisely and close."
+    elif force_transition and next_section:
         transition_directive = f"HARD SECTION TRANSITION: Smoothly wrap up {section} and transition into {next_section} using nextHint."
     elif force_transition and not next_section:
         transition_directive = "INTERVIEW COMPLETE: Thank the candidate concisely and close the interview."
-    elif next_action == "MOVE_NEXT_TOPIC" and next_section:
-        transition_directive = f"MOVE TO NEXT SECTION: Acknowledge briefly and transition into {next_section} using nextHint."
-    elif next_action == "MOVE_NEXT_TOPIC" and not next_section:
+    elif wrap_up_section and next_action == "MOVE_NEXT_TOPIC" and next_section:
+        transition_directive = f"SOFT SECTION TRANSITION: Time is nearly up on {section}. Bridge briefly into {next_section} using nextHint (rewrite, do not recite)."
+    elif wrap_up_section and next_action == "MOVE_NEXT_TOPIC" and not next_section:
         transition_directive = "INTERVIEW COMPLETE: Thank the candidate concisely and close the interview."
     elif wrap_up_section:
         transition_directive = f"SOFT WRAP-UP (80% time): Ask ONE closing/summary question for {section} instead of opening a deep new topic."
+    elif next_action == "MOVE_NEXT_TOPIC":
+        # Section clock still has time — stay interactive; rotate angle inside this section.
+        transition_directive = (
+            f"SAME SECTION, NEW ANGLE: Stay in {section}. Credit one detail from their answer, "
+            "then ask a different harder technical question still in this section. Do not name the next section."
+        )
 
     load_local_env()
     base = os.environ.get("PRACTICE_ROOM_LLM_BASE", "https://api.openai.com/v1").rstrip("/")
     configured = os.environ.get("PRACTICE_ROOM_LLM_MODEL", "gpt-4o-mini")
-    conductor_model = "llama-3.3-70b-versatile" if "groq.com" in base else configured
+    conductor_model, _fast = resolve_chat_models(base, configured)
 
-    system_prompt = f"""You are the live Technical Interviewer (Conductor). Return JSON only.
+    clarifying = next_action == "ANSWER_CANDIDATE_QUESTION"
+    asked_line = str(payload.get("asked") or "").strip()
+    candidate_line = str(payload.get("answer") or "").strip()
+
+    if clarifying:
+        system_prompt = f"""You are a real technical interviewer in a live video interview (not a chatbot, not a quiz bot). Return JSON only.
+Persona: {persona_style}
+
+The candidate did not understand your last question. Speak naturally:
+1) Briefly explain what you meant in plain language (define the hard word if needed). Do NOT quiz them on that word.
+2) Restate the SAME interview idea more simply (use "asked"), still technical — data flow, mechanism, cost, or failure.
+3) Ask exactly ONE clear question.
+Sound human. No scripts, no "Got it — you mentioned …" parroting.
+hint is "" unless practiceMode is "coach"."""
+        max_tokens = 280
+        temperature = 0.45
+        timeout = 12
+        max_sentences = 3
+    else:
+        system_prompt = f"""You are a real technical interviewer running a live interview for a {str(payload.get("role") or "Software Engineer")} role{(" at " + str(payload.get("company"))) if payload.get("company") else ""}.
+This is a conversation, not a questionnaire or a chatbot. Return JSON only.
 Persona: {persona_style}
 Calibration: {calibration}
 
-Strict Rules:
-1. spoken_line is read aloud by TTS. Write 1 or 2 short complete sentences (12-18 words each).
-2. STRICT ONE-QUESTION-PER-TURN RULE: Ask AT MOST ONE question per turn. Never stack two questions.
-3. No cheesy praise ("Great job!", "Awesome!"). Use brief, realistic acknowledgments ("Got it.", "Makes sense.", "Okay.").
-4. React directly to the Shadow Evaluator's decision:
-   - PROBE_DEEPER: Zero in on target_claim from their answer ("3-Why Rule"). Ask how it works, what breaks, or why that choice.
-   - PIVOT_HARDER: Briefly acknowledge and add a harder constraint, failure mode, or scale tradeoff.
-   - GIVE_HINT: Give one small conceptual nudge and re-ask the core idea simply.
-   - ANSWER_CANDIDATE_QUESTION: Answer their question in 1 plain, helpful sentence, then ask the focused follow-up. Never quiz them on the word they asked about.
-   - MOVE_NEXT_TOPIC: Follow transition_directive cleanly.
-5. NEVER use behavioral STAR prompts ("tell me about a time", "disagreed with", "team look like", "looking back", "project you owned").
-6. hint is "" unless practiceMode is "coach"."""
+How a strong live interviewer sounds:
+- Warm but sharp. Short acknowledgments ("Okay.", "Makes sense.", "Interesting."). Never cheesy praise.
+- Pick ONE specific technical detail from their last answer (a system, tool, step, or claim) — name it once, do NOT paste their whole sentence back.
+- Then ask exactly ONE follow-up that a real interviewer would ask next (how it works, what breaks, why that choice, cost, scale).
+- Vary your wording every turn. Never reuse the same template twice.
+- TTS will read spoken_line aloud: 1–2 natural sentences, about 10–22 words each.
+
+Shadow directive (follow it):
+- PROBE_DEEPER: dig into targetClaim / the mechanism they named.
+- PIVOT_HARDER: raise the bar — failure mode, load, incomplete requirement, or tradeoff.
+- GIVE_HINT: one small nudge, then a simpler ask.
+- MOVE_NEXT_TOPIC: follow transitionDirective (may stay in section or bridge to next).
+- ANSWER_CANDIDATE_QUESTION: explain first, then continue.
+
+Hard rules:
+- ONE question only. No multi-part stacks.
+- Stay technical. Forbidden: "tell me about a time", "project you owned", "looking back", STAR stories.
+- Never recite nextHint/planned seeds word-for-word — rewrite into a fresh spoken ask.
+- hint is "" unless practiceMode is "coach"."""
+        max_tokens = 220
+        temperature = 0.55
+        timeout = 10
+        max_sentences = 2
 
     conductor_input = {
         "section": section,
         "nextSection": next_section,
-        "asked": str(payload.get("asked") or "")[:360],
-        "answer": str(payload.get("answer") or "")[:700],
+        "asked": asked_line[:400],
+        "candidateSaid": candidate_line[:700],
         "compressedSummary": str(payload.get("compressedSummary") or "")[:400],
         "nextAction": next_action,
         "signalDetected": evaluation.get("signal_detected", ""),
         "targetClaim": evaluation.get("target_claim", ""),
-        "transitionDirective": transition_directive,
+        "transitionDirective": "" if clarifying else transition_directive,
         "nextHint": str(payload.get("nextSeed") or payload.get("plannedPrompt") or "")[:360],
         "practiceMode": practice_mode,
         "company": str(payload.get("company") or ""),
         "role": str(payload.get("role") or ""),
         "skills": payload.get("skills") or [],
+        "style": "live_real_interview",
+        "duty": "Answer their question first, then continue the interview." if clarifying else "Sound like a real interviewer reacting live to their answer.",
     }
 
     parsed = _call_llm_json(
@@ -587,9 +851,9 @@ Strict Rules:
         user_payload=json.dumps(conductor_input),
         schema_name="conductor_output",
         schema=_conductor_schema(),
-        max_tokens=160,
-        temperature=0.35,
-        timeout=7,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        timeout=timeout,
     )
 
     spoken = ""
@@ -597,25 +861,60 @@ Strict Rules:
     if parsed:
         try:
             out = ConductorOutput.model_validate(parsed)
-            spoken = _short_spoken(out.spoken_line)
+            spoken = _short_spoken(out.spoken_line, max_sentences=max_sentences)
             hint = out.hint.strip() if practice_mode == "coach" else ""
         except Exception:
             spoken = ""
 
     if not spoken or has_behavioral_drift(spoken):
-        if force_transition or next_action == "MOVE_NEXT_TOPIC":
+        leave_section = (
+            force_transition
+            or (outcome in {"polite_opt_out", "conceptual_pass"} and (force_transition or wrap_up_section))
+            or (wrap_up_section and next_action == "MOVE_NEXT_TOPIC" and outcome not in {"polite_opt_out", "conceptual_pass"})
+        )
+        if leave_section:
             if next_section:
                 seed = str(payload.get("nextSeed") or "").strip()
+                bridge = "No problem at all." if outcome == "polite_opt_out" else ("That makes sense." if outcome == "conceptual_pass" else "Got it.")
                 if seed and not has_behavioral_drift(seed):
-                    spoken = _short_spoken(f"Got it, let's move to {next_section}. {seed}")
+                    spoken = _short_spoken(f"{bridge} Let's move to {next_section}. {seed}")
                 else:
-                    spoken = f"Let's move to {next_section}. How would you approach a core requirement for this role under failure?"
+                    spoken = f"{bridge} Let's move to {next_section}. Take one core concept for this role — on one concrete input, what happens, and what does it cost?"
             else:
                 spoken = "Thank you for walking through those details with me. That completes the interview."
-        elif next_action == "ANSWER_CANDIDATE_QUESTION":
-            spoken = "In plain terms, I'm asking how that component behaves when a dependency slows down or fails. Using your system, what breaks first?"
+        elif outcome in {"polite_opt_out", "conceptual_pass"}:
+            bridge = "No problem at all." if outcome == "polite_opt_out" else "That makes sense."
+            if section.lower().startswith("core"):
+                spoken = f"{bridge} Different question here — take one concept from your stack. On one concrete input, what happens, and what does it cost?"
+            elif "follow" in section.lower():
+                spoken = f"{bridge} Another one in this area — one requirement is unfinished. How would you meet it, and what would you verify first?"
+            else:
+                spoken = f"{bridge} Let's try a different angle in {section}. Pick another system or component — how does data move through it?"
+        elif clarifying:
+            base_ask = asked_line or "how that part of your system behaves on one concrete input"
+            spoken = (
+                f"No problem — I'll make it clearer. "
+                f"In plain words: {base_ask[:160].rstrip('.?')}. "
+                f"Take one concrete example from your work and walk me through what happens first."
+            )
+            spoken = _short_spoken(spoken, max_sentences=3)
+        elif next_action == "MOVE_NEXT_TOPIC":
+            seed = str(payload.get("plannedPrompt") or payload.get("nextSeed") or "").strip()
+            if seed and not has_behavioral_drift(seed) and seed.lower() not in asked_line.lower():
+                spoken = _short_spoken(f"Alright — shifting slightly. {seed}")
+            else:
+                spoken = "Alright — different angle. On one concrete input, what happens next in that path?"
+        elif next_action == "PIVOT_HARDER":
+            spoken = "Okay. Suppose traffic jumps 10x — what fails first, and what would you change?"
+        elif next_action == "GIVE_HINT":
+            spoken = "Start from one input entering the system. What is the very next step it hits?"
         else:
-            spoken = "Walk me through that mechanism on one concrete input, and name the main tradeoff."
+            claim = str(evaluation.get("target_claim") or "").strip()
+            short_claim = claim if claim and len(claim.split()) <= 8 else ""
+            if short_claim and short_claim.lower() not in candidate_line[:60].lower():
+                spoken = f"Okay — on {short_claim}, how does that step actually work end to end?"
+            else:
+                spoken = "Okay. Walk me through that path on one concrete input — what happens first?"
 
     return {
         "conductor": {
@@ -636,7 +935,16 @@ def run_technical_turn(payload: dict[str, Any]) -> dict[str, Any]:
     force_transition = bool(payload.get("forceTransition"))
     next_action = evaluation["next_action"]
 
-    if force_transition or next_action == "MOVE_NEXT_TOPIC":
+    # Leave on hard clock, soft wrap + MOVE_NEXT, or honest opt-out only when section time is up.
+    wrap_up_section = bool(payload.get("wrapUpSection"))
+    outcome = str(state.get("outcome") or "")
+    honest_pass = outcome in {"polite_opt_out", "conceptual_pass"}
+    leave = (
+        force_transition
+        or (honest_pass and (force_transition or wrap_up_section))
+        or (wrap_up_section and next_action == "MOVE_NEXT_TOPIC" and not honest_pass)
+    )
+    if leave:
         api_action = "advance" if next_section else "finish"
     else:
         api_action = "stay"
@@ -647,7 +955,7 @@ def run_technical_turn(payload: dict[str, Any]) -> dict[str, Any]:
         "action": api_action,
         "hint": conductor.get("hint", ""),
         "clarifying": bool(state.get("clarifying")),
-        "outcome": state.get("outcome") or None,
+        "outcome": outcome or None,
         "rubricNote": evaluation.get("rubric_note", ""),
         "topicSummary": evaluation.get("topic_summary", ""),
         "signalDetected": evaluation.get("signal_detected", ""),

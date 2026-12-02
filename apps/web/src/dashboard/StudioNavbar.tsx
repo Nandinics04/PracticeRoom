@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { BrandMark } from "../BrandMark";
 import type { StudioView } from "./types";
 
 const VIEWS: { id: StudioView; label: string }[] = [
@@ -44,7 +45,7 @@ export function StudioNavbar({
     }, []);
     return (
         <header className="studio-nav">
-            <p className="studio-brand"><span>pR</span> practiceRoom</p>
+            <p className="studio-brand"><BrandMark /></p>
             <p className="studio-crumb">Studio / {VIEWS.find((item) => item.id === view)?.label}</p>
             <nav className="studio-tabs">
                 {VIEWS.map((item) => (

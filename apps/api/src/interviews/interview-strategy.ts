@@ -124,6 +124,20 @@ class MixedStrategy implements InterviewStrategy{
         return "Claim to test: they state personal ownership in one concrete project.";
     }
 }
+class SkillStrategy implements InterviewStrategy{
+    sectionNames(): string[]{
+        return ["Skill concepts"];
+    }
+    sectionWeights(): number[]{
+        return [1];
+    }
+    introShare(): number{
+        return 0.1;
+    }
+    followUp(_sectionName: string): string{
+        return "Claim to test: they explain the concept with a concrete input, result, and one cost or tradeoff.";
+    }
+}
 const strategies: Record<InterviewType, InterviewStrategy>={
     coding: new CodingStrategy(),
     technical: new TechnicalStrategy(),
@@ -131,6 +145,7 @@ const strategies: Record<InterviewType, InterviewStrategy>={
     system_design: new SystemDesignStrategy(),
     hr: new HrStrategy(),
     mixed: new MixedStrategy(),
+    skill: new SkillStrategy(),
 };
 export function interviewStrategyFor(type: InterviewType): InterviewStrategy{
     return strategies[type];

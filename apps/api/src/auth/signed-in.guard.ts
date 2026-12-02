@@ -1,5 +1,6 @@
 import { CanActivate, ExecutionContext, Inject, Injectable, UnauthorizedException } from "@nestjs/common";
 import type { PracticeAccount } from "@practice-room/shared-types";
+import { authSessionMaxAgeSeconds } from "./session-ttl";
 import { USER_REPOSITORY, type UserRepository } from "./user-repository";
 
 export const SESSION_COOKIE = "practice_room";
@@ -47,7 +48,7 @@ function cookieFlags(): string {
 }
 
 export function sessionCookie(token: string): string {
-    const maxAge = 14 * 24 * 60 * 60;
+    const maxAge = authSessionMaxAgeSeconds();
     return `${SESSION_COOKIE}=${encodeURIComponent(token)}; ${cookieFlags()}; Max-Age=${maxAge}`;
 }
 

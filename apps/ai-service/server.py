@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from mcp.server.mcpserver import MCPServer
 from behavioral_graph import opening_behavioral_turn, plan_behavioral_interview, run_behavioral_turn
-from technical_graph import plan_technical_interview, run_technical_turn
+from technical_graph import plan_skill_interview, plan_technical_interview, run_technical_turn
 
 mcp = MCPServer("practice-room")
 
@@ -49,6 +49,76 @@ def question_excerpt(row: dict) -> str:
 def asked_question(row: dict) -> str:
     title = row["question"].strip().rstrip(".")
     return title if title.endswith("?") else title
+
+
+def search_question_bank(payload: dict | None = None) -> dict:
+    """Browse the public Land the Lab CSV for the Question Banks studio view."""
+    payload = payload or {}
+    try:
+        rows = question_rows()
+    except OSError:
+        return {
+            "source": "Land the Lab",
+            "sourceUrl": "https://landthelab.com",
+            "datasetUrl": DATASET_URL,
+            "total": 0,
+            "companies": [],
+            "rounds": [],
+            "questions": [],
+        }
+
+    company = str(payload.get("company") or "").strip().lower()
+    query = str(payload.get("q") or "").strip().lower()
+    round_name = str(payload.get("round") or "").strip().lower()
+    try:
+        limit = min(100, max(1, int(payload.get("limit") or 40)))
+    except (TypeError, ValueError):
+        limit = 40
+    try:
+        offset = max(0, int(payload.get("offset") or 0))
+    except (TypeError, ValueError):
+        offset = 0
+
+    filtered = rows
+    if company:
+        filtered = [row for row in filtered if (row.get("company") or "").strip().lower() == company]
+    if round_name:
+        filtered = [row for row in filtered if (row.get("round") or "").strip().lower() == round_name]
+    if query:
+        filtered = [
+            row
+            for row in filtered
+            if query in (row.get("question") or "").lower()
+            or query in (row.get("company") or "").lower()
+            or query in (row.get("type") or "").lower()
+            or query in (row.get("round") or "").lower()
+        ]
+
+    filtered.sort(key=lambda row: row.get("last_asked") or "", reverse=True)
+    page = filtered[offset : offset + limit]
+    companies = sorted({(row.get("company") or "").strip() for row in rows if (row.get("company") or "").strip()})
+    rounds = sorted({(row.get("round") or "").strip() for row in rows if (row.get("round") or "").strip()})
+    return {
+        "source": "Land the Lab",
+        "sourceUrl": "https://landthelab.com",
+        "datasetUrl": DATASET_URL,
+        "total": len(filtered),
+        "companies": companies,
+        "rounds": rounds,
+        "questions": [
+            {
+                "company": (row.get("company") or "").strip(),
+                "question": (row.get("question") or "").strip(),
+                "url": (row.get("url") or "").strip(),
+                "type": (row.get("type") or "").strip(),
+                "round": (row.get("round") or "").strip(),
+                "frequency": (row.get("frequency") or "").strip(),
+                "lastAsked": (row.get("last_asked") or "").strip(),
+            }
+            for row in page
+            if (row.get("question") or "").strip()
+        ],
+    }
 
 ROUNDS_FOR_TYPE = {
     "behavioral": ("behavioral",),
@@ -184,6 +254,11 @@ def typed_question(topic: str, section: str, interview_type: str, index: int) ->
             f"Walk me through one technical mechanism from that work for {role}. How did it work on one input?",
             f"Tell me about a time pressure hit that work as a {role}. What did you do, and what was the result?",
         ),
+        "skill": (
+            f"Take one core concept in {role}. On one concrete input, what happens, and what does it cost?",
+            f"In {role}, walk through one mechanism with a concrete input, the result, and one tradeoff.",
+            f"Where does {role} break first under a harder input, and how do you detect that?",
+        ),
     }
     choices = by_type.get(interview_type, by_type["technical"])
     return choices[index % len(choices)]
@@ -295,6 +370,7 @@ Input: a literal value, such as [1, 2, 2] or "abba"
 Output: the result of that input, computed by hand
 Input and Output are both required. Never write "a tiny input", "the example", or "use the bounds named in the statement". The later prompts stay on that same function: ask them to write it, then ask for its time cost and space cost.
 Technical: Introduction is spoken separately as a greeting only. Background names one system from the resume and asks how data moved and why that shape. Core concepts is the deepest slot: a fundamentals question on a skill from the form, with one concrete input, the result, and a cost or tradeoff. Follow-ups asks how they would meet one job requirement when a detail is missing or something fails. Never use behavioral story prompts in a technical round.
+Skill: Introduction is spoken separately as a greeting only. There is one content section, Skill concepts. Ask concept questions only on the listed skills, with one concrete input, the result, and a cost or tradeoff. Never use behavioral story prompts. Do not invent company rounds or interview types.
 System design: requirements from the job description, then the design for that role, then one option they would reject.
 Behavioral and HR: a past situation, the action they took, and a result that can be checked. A project story belongs here, not in a technical round.
 Mixed: one introduction, one technical mechanism from the resume or the skills, one behavioral situation.
@@ -305,6 +381,7 @@ PREPARE_FAST = """Return JSON only:
 Copy each sectionName exactly. One different question per section. Write from resume, skills, company, role, and jobRequirement. Never reuse a canned line.
 Match interviewType strictly. Never mix rounds.
 Technical (never behavioral): Background asks how one resume system moves data and why that shape. Core concepts asks a stack fundamental with one concrete input, the result, and a cost. Follow-ups asks how they would meet one jobRequirement when a detail is missing or a component fails. Forbidden phrases: "tell me about a time", "project you owned", "looking back", "what would you do differently".
+Skill (never behavioral): Only Skill concepts after intro. Ask fundamentals on the listed skills with one concrete input, result, and cost. Forbidden STAR phrases.
 Behavioral: Four-section arc — Warm-up & Pitch, Resume Deep-Dive, Core Competency Scenarios, Culture Fit & Reverse Q&A. Author fresh STAR questions from resume/JD theme banks; never paste a fixed questionnaire. Ownership must be personal ("I"), not only "we".
 System design: Requirements first, then Design (APIs/data), then Tradeoffs (scale or failure). Seniority from experienceLevel.
 Coding: First prompt starts with "Problem statement", names the function in codingLanguage, Constraints, Example Input and Output. Later sections stay on that same function.
@@ -451,7 +528,7 @@ def questions_usable(payload: dict, questions: list[dict]) -> bool:
         prompt = str(question.get("prompt") or "")
         if len(prompt.split()) < 8:
             return False
-        if kind in {"technical", "coding", "system_design"} and behavioral_prompt(prompt):
+        if kind in {"technical", "coding", "system_design", "skill"} and behavioral_prompt(prompt):
             return False
         if kind == "coding" and index == 0 and not prompt.lower().startswith("problem statement"):
             return False
@@ -471,30 +548,30 @@ def questions_match_form(payload: dict, questions: list[dict]) -> bool:
 
 
 def prepare_model_name(base: str, configured: str) -> str:
-    if "groq.com" in base and "gpt-oss" in configured:
-        return "llama-3.3-70b-versatile"
-    return configured
+    from technical_graph import resolve_chat_models
+    strong, _fast = resolve_chat_models(base, configured)
+    return strong
 
 
 def live_model_name(base: str, configured: str) -> str:
-    """Strong live interviewer."""
-    if "groq.com" in base:
-        return "llama-3.3-70b-versatile"
-    return configured
+    """Strong live interviewer — use the configured Groq catalog model (often openai/gpt-oss-*)."""
+    from technical_graph import resolve_chat_models
+    strong, _fast = resolve_chat_models(base, configured)
+    return strong
 
 
 def question_model_name(base: str, configured: str) -> str:
-    """Background / prep model — fast, runs while the other section is live."""
-    if "groq.com" in base:
-        return "llama-3.1-8b-instant"
-    return configured
+    """Background / prep model — faster sibling when available."""
+    from technical_graph import resolve_chat_models
+    _strong, fast = resolve_chat_models(base, configured)
+    return fast
 
 
 def strong_question_model_name(base: str, configured: str) -> str:
     """Stronger model for writing the initial section seeds."""
-    if "groq.com" in base:
-        return "llama-3.3-70b-versatile"
-    return configured
+    from technical_graph import resolve_chat_models
+    strong, _fast = resolve_chat_models(base, configured)
+    return strong
 
 
 def questions_from_model(payload: dict, redo: bool = False) -> list[dict]:
@@ -536,7 +613,7 @@ def questions_from_model(payload: dict, redo: bool = False) -> list[dict]:
                 use_schema = False
                 continue
             if attempt == 0 and error.code in (400, 404):
-                request_body["model"] = "llama-3.1-8b-instant"
+                request_body["model"] = question_model_name(base, configured)
                 request_body.pop("reasoning_effort", None)
                 continue
             return []
@@ -663,7 +740,7 @@ def form_brief(payload: dict) -> str:
         lines.append(f"notes: {materials[:240]}")
     sections = payload.get("sections") or []
     lines.append("sections: " + ", ".join(str(section) for section in sections))
-    lines.append("prepareVersion: behavioral-arc-cot-8")
+    lines.append("prepareVersion: fast-prepare-skip-rotate-1")
     lines.append("behavioralArc: Warm-up&Pitch ~3m | Resume Deep-Dive ~8m | Core Competency ~14m | Culture Fit&Reverse Q&A ~5m")
     return "\n".join(lines)
 
@@ -739,6 +816,12 @@ def prepare_questions(payload: dict) -> list[dict]:
             ready = blueprint["questions"]
             write_plan_cache(payload, ready)
             return ready
+    if interview_type == "skill":
+        blueprint = plan_skill_interview(payload)
+        if blueprint and questions_usable(payload, blueprint.get("questions") or []):
+            ready = blueprint["questions"]
+            write_plan_cache(payload, ready)
+            return ready
     if interview_type == "behavioral":
         blueprint = plan_behavioral_interview(payload)
         if blueprint and questions_usable(payload, blueprint.get("questions") or []):
@@ -760,7 +843,7 @@ def prepare_questions(payload: dict) -> list[dict]:
     for index, question in enumerate(questions):
         prompt = str(question.get("prompt") or "")
         section = sections[index] if index < len(sections) else str(question.get("sectionName") or "")
-        if interview_type in {"technical", "coding", "system_design"} and behavioral_prompt(prompt):
+        if interview_type in {"technical", "coding", "system_design", "skill"} and behavioral_prompt(prompt):
             prompt = typed_question(topic, section, interview_type, index)
             from_model = False
         repaired.append({**question, "sectionName": section, "prompt": prompt})
@@ -1036,32 +1119,37 @@ The answer was spoken. A word may still be a mishearing of a term in the resume 
 probes is how many follow-ups you already asked on this question. For behavioral, technical, system design, and HR, two is the maximum. When probes is 2 or more and interviewType is not coding, action is advance. For coding, probes does not end the problem. Keep answering their doubts.
 When you advance, ask the planned next question in your own words and tie it to one thing they said.
 On the last section, after they answer it, finish.
-Match interviewType. Behavioral and HR ask for a past situation, their action, and the result. Coding asks for an approach and a choice in the code. Technical asks how something named in the resume works, then a short puzzle, then one job requirement. Do not ask a technical candidate to tell a project story. System design asks for a requirement and a tradeoff. Do not ask a coding or design question in a behavioral or HR interview.
+Match interviewType. Behavioral and HR ask for a past situation, their action, and the result. Coding asks for an approach and a choice in the code. Technical asks how something named in the resume works, then a short puzzle, then one job requirement. Skill asks concept questions only on the listed skills after intro — no interview-type rounds, no STAR stories. Do not ask a technical or skill candidate to tell a project story. System design asks for a requirement and a tradeoff. Do not ask a coding or design question in a behavioral or HR interview.
 Speech pace, filler words, a hidden browser tab, and how many faces the camera sees can change your reply. Do not score accent, appearance, or emotion. Mention the camera or the tab only to invite them back.
 Do not recite a methodology article. Do not say "keep the focus on"."""
 
-INTERVIEWER_LIVE = """You are a live interviewer in a practice room. Return JSON only.
-Fields: spoken_line (read aloud), action (stay|advance|finish), internal_note (private), hint (coach only).
+INTERVIEWER_LIVE = """You are a real interviewer in a live mock interview — warm, sharp, conversational. Return JSON only.
+Fields: spoken_line (read aloud by TTS), action (stay|advance|finish), internal_note (private), hint (coach only).
 
-STRUCTURE — read every turn in this order:
-1) Inputs: interviewType, section, company, role, skills, resume, jobDescription, asked, answer, priorAnswer, topicHint, nextHint, probes, forceStayInSection, allowStay.
-2) topicHint and nextHint are PRIVATE seeds. Never recite them word for word. Rewrite into a fresh spoken question that reacts to their last answer.
-3) spoken_line must be interactive: credit or challenge one concrete detail from answer (or priorAnswer). Do not ignore what they said.
-4) If they sound confused ("what situation", "what are you asking", "which question"), action is stay. Rephrase the current idea in plain words and ask one clear question. Do not jump to a new topic.
-5) If the answer is weak, vague, or wrong and probes < 2, action is stay. Name the weak part, then ask one precise follow-up. Max two follow-ups on the same question.
-6) If forceStayInSection is true, action must be stay. Ask another question in THIS section, still tied to their answer and interviewType.
-7) If allowStay is false and forceStayInSection is false, action is advance.
-8) If they clearly opt out (do not know / skip / next question) and forceStayInSection is false, action is advance with a short bridge, then a new question authored from topicHint/nextHint + their answer.
-9) Never repeat asked. Never switch interviewType. Never paste JSON, action names, or tags into spoken_line.
-10) spoken_line is one or two short complete sentences (about 12–18 words each).
+Sound like a human interviewer, not a bot:
+- React to ONE concrete detail from their answer (tool, step, number, choice). Name it briefly — never paste their whole sentence back ("Got it — you mentioned …").
+- Then ask exactly ONE natural follow-up a real interviewer would ask next.
+- Vary phrasing every turn. Short acknowledgments: "Okay.", "Makes sense.", "Interesting.", "Alright."
+- No cheesy praise. No questionnaire tone. No multi-part question stacks.
+- spoken_line: 1–2 short spoken sentences (~10–20 words each).
+
+STRUCTURE each turn:
+1) Read interviewType, section, company, role, asked, answer, priorAnswer, topicHint, nextHint, probes, forceStayInSection, allowStay.
+2) topicHint/nextHint are PRIVATE seeds — rewrite; never recite word for word.
+3) Confused candidate → action stay; explain plainly; re-ask the same idea.
+4) Weak/vague answer and probes < 2 → action stay; probe the weak part.
+5) forceStayInSection true → action stay.
+6) allowStay false and forceStayInSection false → action advance.
+7) Honest opt-out (don't know / skip) and forceStayInSection false → action advance with a brief bridge, then a fresh rewritten next question.
+8) Never repeat asked. Never switch interviewType. Never put JSON/action names in spoken_line.
 
 TYPE LOCK:
-- technical: mechanisms, data flow, APIs, storage, failure modes, cost/complexity, job requirements. Forbidden phrases: "tell me about a time", "disagreed with", "team look like", "looking back", "project you owned", "what would you do differently", "personally own in that situation".
-- coding: stay on the on-screen problem; clarify doubts; do not invent a new problem.
-- system_design: requirements, components, tradeoffs, scale and failure.
-- behavioral: one past situation, their personal action, measurable result — still rewrite from their words, never a canned STAR script.
-- hr: motivation and fit for this company/role.
-- mixed: follow the current section's focus.
+- technical: mechanisms, data flow, APIs, storage, failure modes, cost. Forbidden: "tell me about a time", "project you owned", "looking back", STAR stories.
+- skill: concepts on the listed skills only — concrete input, result, cost/tradeoff. Same STAR forbidden list as technical.
+- coding: stay on the on-screen problem.
+- system_design: requirements, components, tradeoffs, scale/failure.
+- behavioral: past situation, personal action, result — rewrite from their words.
+- hr: motivation/fit. mixed: follow the current section.
 
 hint is "" unless practiceMode is coach."""
 
@@ -1080,8 +1168,8 @@ def reply_text(message: dict) -> str:
 
 
 PLANNER = """Turn one practice request into an interview setup. Return JSON only:
-{"mode":"job"|"skill","company":"","role":"","description":"","skills":[string],"interviewType":"behavioral"|"coding"|"technical"|"system_design"|"hr"|"mixed","experienceLevel":"entry"|"mid"|"senior","difficulty":"easy"|"medium"|"hard","durationMinutes":20}
-If they name a company, mode is job. If they name only a skill, mode is skill and company is empty. Use the round they asked for. Behavioral means interviewType behavioral. Coding means interviewType coding. Technical or "software engineer interview" without a round means interviewType technical. If they name a company and no round, and the role is engineering, interviewType is technical (not behavioral). role is Software Engineer when they name none. experienceLevel is entry for new grad or L3, senior for senior or L5 and above, otherwise mid. description states the company, role, level, and round. Do not invent a company. durationMinutes is from 15 to 30."""
+{"mode":"job"|"skill","company":"","role":"","description":"","skills":[string],"interviewType":"behavioral"|"coding"|"technical"|"system_design"|"hr"|"mixed"|"skill","experienceLevel":"entry"|"mid"|"senior","difficulty":"easy"|"medium"|"hard","durationMinutes":20}
+If they name a company, mode is job. If they name only a skill, mode is skill, company is empty, and interviewType is skill. Skill rounds have no interview type pills — only skills practice. For company rounds, use the round they asked for. Behavioral means interviewType behavioral. Coding means interviewType coding. Technical or "software engineer interview" without a round means interviewType technical. If they name a company and no round, and the role is engineering, interviewType is technical (not behavioral). role is Software Engineer when they name none. experienceLevel is entry for new grad or L3, senior for senior or L5 and above, otherwise mid. description states the company, role, level, and round. Do not invent a company. durationMinutes is from 15 to 30."""
 
 
 def plan_setup(request: str) -> dict:
@@ -1319,9 +1407,9 @@ def dynamic_next_prompt(payload: dict) -> str:
     kind = str(payload.get("interviewType") or "technical")
     asked = str(payload.get("asked") or "")
     seed = short_spoken(str(payload.get("nextSeed") or payload.get("plannedPrompt") or ""))
-    if kind in {"technical", "coding", "system_design"} and (not seed or behavioral_prompt(seed) or same_line(seed, asked)):
+    if kind in {"technical", "coding", "system_design", "skill"} and (not seed or behavioral_prompt(seed) or same_line(seed, asked)):
         return opening_task({**payload, "plannedPrompt": ""})
-    if seed and not same_line(seed, asked) and not (kind in {"technical", "coding", "system_design"} and behavioral_prompt(seed)):
+    if seed and not same_line(seed, asked) and not (kind in {"technical", "coding", "system_design", "skill"} and behavioral_prompt(seed)):
         # Paraphrase cue only — still rewrite into a short interactive ask.
         if kind == "technical":
             return "Building on what you just said, how does that piece behave on one concrete input?"
@@ -1614,10 +1702,11 @@ def introduction_reply(payload: dict) -> dict | None:
     nxt = short_spoken(planned) if planned else opening_task(payload)
     content = looks_like_content(answer)
     if probes >= 1 or content:
-        thanks = f"Thanks{(' ' + name) if name else ''}."
+        thanks = f"Nice to meet you{(' ' + name) if name else ''}."
+        bridge = "Let's dive into the technical side."
         return {
             "sectionName": "Introduction",
-            "prompt": short_spoken(f"{thanks} {nxt}"),
+            "prompt": short_spoken(f"{thanks} {bridge} {nxt}"),
             "action": "advance",
             "hint": "",
             "clarifying": False,
@@ -1625,7 +1714,7 @@ def introduction_reply(payload: dict) -> dict | None:
     if not looks_like_intro(answer):
         return {
             "sectionName": "Introduction",
-            "prompt": "Go ahead and start. Say hello, and tell me your name.",
+            "prompt": "Whenever you're ready — a quick hello and your name is perfect.",
             "action": "stay",
             "hint": "",
             "clarifying": False,
@@ -1633,14 +1722,14 @@ def introduction_reply(payload: dict) -> dict | None:
     if not name:
         return {
             "sectionName": "Introduction",
-            "prompt": f"{mine} What's your name?",
+            "prompt": f"{mine} What name should I use for you?",
             "action": "stay",
             "hint": "",
             "clarifying": False,
         }
     return {
         "sectionName": "Introduction",
-        "prompt": short_spoken(f"{mine} {nxt}"),
+        "prompt": short_spoken(f"{mine} Great — let's get into it. {nxt}"),
         "action": "advance",
         "hint": "",
         "clarifying": False,
@@ -1652,7 +1741,7 @@ def seed_next_question(payload: dict) -> dict:
     planned = short_spoken(str(payload.get("plannedPrompt") or ""))
     kind = str(payload.get("interviewType") or "technical")
     section = str(payload.get("section") or "Next")
-    if kind in {"technical", "coding", "system_design"} and behavioral_prompt(planned):
+    if kind in {"technical", "coding", "system_design", "skill"} and behavioral_prompt(planned):
         planned = opening_task({**payload, "plannedPrompt": ""})
     load_local_env()
     key = os.environ.get("PRACTICE_ROOM_LLM_KEY", "").strip()
@@ -1674,19 +1763,18 @@ def seed_next_question(payload: dict) -> dict:
     }
     body = {
         "model": model,
-        "temperature": 0.5,
-        "max_tokens": 90,
+        "temperature": 0.55,
+        "max_tokens": 160,
         "messages": [
             {
                 "role": "system",
                 "content": (
-                    "Author the next spoken interview question for this section. Return JSON only: "
+                    "You are a live interviewer bridging to the next topic. Return JSON only: "
                     '{"spoken_line":"","action":"advance","internal_note":"","hint":""}. '
-                    "spoken_line is one or two short sentences that react to their last answer. "
-                    "seed is a private topic hint — never recite it. "
-                    "Stay strictly on interviewType. "
-                    "Technical/coding/system_design: mechanisms, data flow, fundamentals, costs — never STAR, disagreement, team-culture, or looking-back questions. "
-                    "Behavioral: one situation, personal action, measurable result — still rewrite from their words."
+                    "spoken_line: one short bridge + ONE fresh question that reacts to their last answer. "
+                    "Sound human — not a script. seed is private; never recite it. "
+                    "Technical: mechanisms, data flow, costs — never STAR stories. "
+                    "Behavioral: situation, personal action, result — rewrite from their words."
                 ),
             },
             {"role": "user", "content": json.dumps(brief)},
@@ -1694,17 +1782,20 @@ def seed_next_question(payload: dict) -> dict:
     }
     if "groq.com" in base:
         body["response_format"] = INTERVIEWER_SCHEMA
+    if "gpt-oss" in model:
+        body["reasoning_effort"] = "low"
+        body["max_tokens"] = 220
     request = urllib.request.Request(
         f"{base}/chat/completions",
         data=json.dumps(body).encode(),
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": BROWSER},
     )
     try:
-        with urllib.request.urlopen(request, timeout=8) as response:
+        with urllib.request.urlopen(request, timeout=10) as response:
             data = json.loads(response.read().decode())
         parsed = parse_interviewer(reply_text(data["choices"][0]["message"]))
         prompt = spoken_only(str((parsed or {}).get("prompt") or ""))
-        if not prompt or (kind in {"technical", "coding", "system_design"} and behavioral_prompt(prompt)):
+        if not prompt or (kind in {"technical", "coding", "system_design", "skill"} and behavioral_prompt(prompt)):
             prompt = planned or opening_task(payload)
         return {"sectionName": section, "prompt": short_spoken(prompt), "action": "advance", "hint": "", "clarifying": False}
     except (TimeoutError, urllib.error.URLError, urllib.error.HTTPError, KeyError, IndexError, TypeError, json.JSONDecodeError):
@@ -1719,7 +1810,7 @@ def prepared_question(payload: dict) -> str:
     if not planned or planned.lower().startswith("problem statement"):
         return ""
     kind = str(payload.get("interviewType") or "")
-    if kind in {"technical", "coding", "system_design"} and behavioral_prompt(planned):
+    if kind in {"technical", "coding", "system_design", "skill"} and behavioral_prompt(planned):
         return ""
     asked = str(payload.get("asked") or "")
     if asked and same_line(planned, asked):
@@ -1749,7 +1840,7 @@ def model_reply(payload: dict) -> dict:
     intro = introduction_reply(payload)
     if intro:
         return intro
-    if str(payload.get("interviewType") or "") == "technical":
+    if str(payload.get("interviewType") or "") in {"technical", "skill"}:
         return run_technical_turn(payload)
     load_local_env()
     key = os.environ.get("PRACTICE_ROOM_LLM_KEY", "").strip()
@@ -1767,7 +1858,7 @@ def model_reply(payload: dict) -> dict:
     kind = str(payload.get("interviewType") or "technical")
     topic_hint = str(payload.get("plannedPrompt") or "")[:400]
     next_hint = str(payload.get("nextSeed") or "")[:400]
-    if kind in {"technical", "coding", "system_design"}:
+    if kind in {"technical", "coding", "system_design", "skill"}:
         if behavioral_prompt(topic_hint):
             topic_hint = ""
         if behavioral_prompt(next_hint):
@@ -1799,8 +1890,8 @@ def model_reply(payload: dict) -> dict:
     }
     request_body = {
         "model": model,
-        "temperature": 0.4,
-        "max_tokens": 120,
+        "temperature": 0.55,
+        "max_tokens": 160,
         "messages": [
             {"role": "system", "content": EXPLAINER if explaining else INTERVIEWER_LIVE},
             {"role": "user", "content": json.dumps(brief)},
@@ -1833,7 +1924,7 @@ def model_reply(payload: dict) -> dict:
                 use_schema = False
                 continue
             if attempt == 0 and error.code in (400, 404):
-                request_body["model"] = "llama-3.1-8b-instant"
+                request_body["model"] = question_model_name(base, configured)
                 request_body.pop("reasoning_effort", None)
                 request_body["max_tokens"] = 120
                 continue
@@ -1906,12 +1997,12 @@ def model_reply(payload: dict) -> dict:
             action = "stay"
             if not prompt or (asked and same_line(prompt, asked)):
                 prompt = "Tell me the part of the problem you want clarified. The problem and your code stay as they are."
-    if kind in {"technical", "coding", "system_design"} and behavioral_prompt(prompt):
+    if kind in {"technical", "coding", "system_design", "skill"} and behavioral_prompt(prompt):
         prompt = fallback_line(payload)["prompt"] if action == "stay" else opening_task({**payload, "plannedPrompt": ""})
     if action == "advance" and (
         not prompt
         or same_line(prompt, asked)
-        or (kind in {"technical", "coding", "system_design"} and behavioral_prompt(prompt))
+        or (kind in {"technical", "coding", "system_design", "skill"} and behavioral_prompt(prompt))
     ):
         prompt = dynamic_next_prompt(payload)
     # Never let a scripted seed leak into the spoken line.
