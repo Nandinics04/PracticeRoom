@@ -2,7 +2,7 @@
 # Deploy: fly launch --no-deploy  (or fly apps create) then fly deploy
 # Secrets: fly secrets set PRACTICE_ROOM_LLM_KEY=... PRACTICE_ROOM_LLM_BASE=... PRACTICE_ROOM_LLM_MODEL=...
 
-app = "practice-room"
+app = "hirepro-nandini"
 primary_region = "sin"
 
 [build]
@@ -15,6 +15,9 @@ primary_region = "sin"
   PORT = "3000"
   PRACTICE_ROOM_DATA_DIR = "/data"
   PRACTICE_ROOM_AI_SERVICE = "/app/apps/ai-service"
+  CORS_ORIGIN = "https://hirepro-nandini.fly.dev"
+  PRACTICE_ROOM_LLM_BASE = "https://api.groq.com/openai/v1"
+  PRACTICE_ROOM_LLM_MODEL = "openai/gpt-oss-120b"
 
 [http_service]
   internal_port = 8080
